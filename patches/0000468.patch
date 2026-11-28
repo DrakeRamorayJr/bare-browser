@@ -1,0 +1,516 @@
+From d2bfc48554d0d93784cebbfc3a26a1e48eff93fd Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:06:47 +0000
+Subject: [PATCH] Bare: keep the shrunken page card below the status bar
+
+When the bottom tab sheet was pulled up, the page shrank into a card and
+jumped up behind the status bar, so its top edge and top corners were hidden
+under the clock and icons while the sides had a gap.
+
+The card was moved up by the status bar height as the sheet opened, so that
+the page backdrop would also cover the status bar area. The card itself was
+moved with it.
+
+The card now moves down instead, so that its top sits below the status bar
+with the same gap as on the sides, scaled with the sheet as it opens. All
+four rounded corners stay visible. The backdrop behind the card keeps its own
+shift so it still covers the status bar area. The full-open layout and the
+close path are unchanged.
+
+The unit tests cover the card's top gap matching its side gap below the
+status bar while the sheet opens and at half height, and the tests that
+checked the old upward shift now check the new downward one.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  |  61 +++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 309 +++++++++++++++++-
+ 2 files changed, 334 insertions(+), 36 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 345c75faeb..c5dc9154e6 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -3737,9 +3737,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             page.setPivotY(0f);
+             page.setScaleX(scale);
+             page.setScaleY(scale);
+-            shift = placePageCardTop(page);
+-            // The page view starts below the status bar. Without this, that
+-            // translation is clipped and the top of the page disappears.
++            shift = placePageCardTop(page, dim, scale);
++            // The page parent can start below the status bar. Without this,
++            // the backdrop stretching into the status bar is clipped.
+             clearPageAncestorClip(page);
+             mPageCornerRadius = dp(PAGE_CORNER_DP) * dim;
+             mPageTopInset = 0;
+@@ -3747,7 +3747,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             page.setClipToOutline(true);
+             page.invalidateOutline();
+             ensurePageBackdrop(page, dim);
+-            placePageBackdrop(shift);
++            placePageBackdrop(pageBackdropTopShift(page));
+             if (fillCloseBand) fillBottomChrome(page);
+         }
+         mClosePageLatched = true;
+@@ -3801,7 +3801,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             page.invalidateOutline();
+             ensurePageBackdrop(page, dim);
+             if (mPageBackdrop != null) mPageBackdrop.setAlpha(handoff);
+-            placePageBackdrop(shift);
++            placePageBackdrop(pageBackdropTopShift(page));
+             fillBottomChrome(page);
+         }
+         mPageDim = dim;
+@@ -4197,26 +4197,51 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     }
+ 
+     /**
+-     * Puts the card's top at screen y = 0. Pivot Y is 0, so the scale does not move the top.
+-     * The shift is capped at the status-bar height so a bad location cannot shove the page
+-     * off the screen. Returns the translation applied.
++     * Places the shrunken card below the status bar with a top gap matching its left and right
++     * side gaps. At {@code dim == 0} the translation equals the resting translation (no jump on
++     * frame 1); as {@code dim} rises toward 1, any status-bar overlap eases out while the side
++     * gap grows. Pivot Y is 0, so scaling does not move the top edge. Returns the translation
++     * applied.
+      */
+-    private float placePageCardTop(View page) {
++    private float placePageCardTop(View page, float dim, float scale) {
++        float base = mHaveSavedPageTranslation ? mSavedPageTranslationY : 0f;
++        int width = page.getWidth();
++        if (width <= 0 && page.getParent() instanceof View parent) {
++            width = parent.getWidth();
++        }
++        float sideGap = width > 0 ? width * Math.max(0f, 1f - scale) * 0.5f : 0f;
++        float extraInset = 0f;
++        if (page.getParent() instanceof View parent && parent.isAttachedToWindow()) {
++            int[] parentLoc = new int[2];
++            parent.getLocationOnScreen(parentLoc);
++            float restTop = parentLoc[1] + page.getTop() + base;
++            int topInset = mTopInset > 0 ? mTopInset : systemDimension("status_bar_height");
++            if (topInset > restTop) {
++                extraInset = (topInset - restTop) * Math.min(1f, Math.max(0f, dim));
++            }
++        }
++        float shift = base + extraInset + sideGap;
++        page.setTranslationY(shift);
++        return shift;
++    }
++
++    /**
++     * Upward translation that stretches {@code mPageBackdrop} to screen y = 0 when the page's
++     * parent starts below the status bar, so the status bar shares the same surround colour as
++     * the top and side gaps around the card. Returns 0 when the backdrop already reaches y = 0.
++     */
++    private float pageBackdropTopShift(View page) {
+         if (!(page.getParent() instanceof View parent) || !parent.isAttachedToWindow()) {
+-            float shift = mHaveSavedPageTranslation ? mSavedPageTranslationY : 0f;
+-            page.setTranslationY(shift);
+-            return shift;
++            return 0f;
+         }
+         int[] parentLoc = new int[2];
+         parent.getLocationOnScreen(parentLoc);
+-        float layoutTop = parentLoc[1] + page.getTop();
+-        if (layoutTop < 0f) layoutTop = 0f;
+-        float shift = -layoutTop;
++        View backdrop = mPageBackdrop;
++        float top = parentLoc[1] + (backdrop != null ? backdrop.getTop() : 0);
++        if (top <= 0f) return 0f;
+         int cap = mTopInset > 0 ? mTopInset : systemDimension("status_bar_height");
+         if (cap <= 0) cap = dp(48);
+-        if (shift < -cap) shift = -cap;
+-        page.setTranslationY(shift);
+-        return shift;
++        return -Math.min(top, cap);
+     }
+ 
+     /**
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 2b8ed45296..ad309360f2 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -918,7 +918,8 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertTrue(page.getClipToOutline());
+         assertEquals(px(20), mDrawer.pageCornerRadiusForTesting(), 1.5f);
+         assertEquals(0, mDrawer.pageTopInsetForTesting());
+-        assertTrue(page.getTranslationY() <= 0.5f);
++        // Fix 3 keeps the shrunken card below the status bar with equal top and side gaps.
++        assertEquals(expectedPageShift(page), page.getTranslationY(), 1f);
+         View scrim = sheetScrim();
+         assertTrue(scrim.getAlpha() >= 0.3f && scrim.getAlpha() <= 0.4f);
+         assertEquals(0, mDrawer.blurRadiusForTesting());
+@@ -5054,15 +5055,23 @@ public class BareVerticalTabsDrawerUnitTest {
+         return page;
+     }
+ 
+-    private float expectedPageShift(int topMarginPx) {
+-        int statusBarRes =
+-                mActivity.getResources().getIdentifier("status_bar_height", "dimen", "android");
+-        int cap =
+-                statusBarRes > 0
+-                        ? mActivity.getResources().getDimensionPixelSize(statusBarRes)
+-                        : px(48);
+-        if (cap <= 0) cap = px(48);
+-        return -Math.min(topMarginPx, cap);
++    private float expectedPageShift(View page) {
++        int statusBar = statusBarHeightForTesting();
++        int[] parentAt = new int[2];
++        ((View) page.getParent()).getLocationOnScreen(parentAt);
++        float restTop = parentAt[1] + page.getTop();
++        float progress = mDrawer.progressForTesting();
++        float half = BareTabSheetSnap.HALF_RATIO;
++        float dim =
++                progress <= half
++                        ? progress / half
++                        : 1f + 0.25f * ((progress - half) / (1f - half));
++        float extraInset =
++                statusBar > restTop
++                        ? (statusBar - restTop) * Math.min(1f, Math.max(0f, dim))
++                        : 0f;
++        float sideGap = page.getWidth() * Math.max(0f, 1f - page.getScaleX()) * 0.5f;
++        return extraInset + sideGap;
+     }
+ 
+     private View attachBottomBar(int heightPx) {
+@@ -5094,14 +5103,17 @@ public class BareVerticalTabsDrawerUnitTest {
+         mDrawer.finishAnimationForTesting();
+         ShadowLooper.idleMainLooper();
+ 
+-        float expectedShift = expectedPageShift(px(32));
+-        assertTrue("expectedShift=" + expectedShift, expectedShift < -1f);
++        // Fix 3 shifts the shrunken card down below the status bar by its side gap instead of up by -topInset.
++        float expectedShift = expectedPageShift(page);
++        assertTrue("expectedShift=" + expectedShift, expectedShift > 1f);
+         assertEquals(expectedShift, page.getTranslationY(), 1f);
+         assertEquals(
+                 android.graphics.Color.TRANSPARENT, mActivity.getWindow().getStatusBarColor());
+         View backdrop = content().findViewWithTag("page_card_backdrop");
+         assertNotNull(backdrop);
+         assertEquals(1f, backdrop.getAlpha(), 0.001f);
++        assertTrue(backdrop.getTranslationY() <= 0.5f);
++        assertTrue(backdrop.getScaleY() >= 1f);
+ 
+         mDrawer.close();
+         for (int i = 0;
+@@ -5139,7 +5151,7 @@ public class BareVerticalTabsDrawerUnitTest {
+             float backdropAlpha = backdrop.getAlpha();
+             int statusAlpha =
+                     android.graphics.Color.alpha(mActivity.getWindow().getStatusBarColor());
+-            assertTrue("fade=" + fade + " y=" + y + " prev=" + prevY, y > prevY);
++            assertTrue("fade=" + fade + " y=" + y + " prev=" + prevY, y < prevY);
+             assertTrue(
+                     "fade=" + fade + " backdrop=" + backdropAlpha + " prev=" + prevBackdropAlpha,
+                     backdropAlpha < prevBackdropAlpha);
+@@ -5181,12 +5193,15 @@ public class BareVerticalTabsDrawerUnitTest {
+         android.widget.ImageView shield = new android.widget.ImageView(mActivity);
+         parkTheCloseMorph(bar, shield);
+ 
+-        float expectedShift = expectedPageShift(px(32));
++        // Fix 3 shifts the card down by its scaled side gap, so the close fade eases positive Y back to 0.
++        float parkedShift = page.getTranslationY();
++        assertTrue("parkedShift=" + parkedShift, parkedShift > 2f);
++        assertEquals(pageCardSideGap(page), parkedShift, 1f);
+         mDrawer.revealCloseHandoffForTesting();
+         mDrawer.setCloseHandoffFadeForTesting(0.5f);
+         assertTrue(
+-                "mid y=" + page.getTranslationY() + " shift=" + expectedShift,
+-                page.getTranslationY() < -1f && page.getTranslationY() > expectedShift + 1f);
++                "mid y=" + page.getTranslationY() + " parked=" + parkedShift,
++                page.getTranslationY() > 1f && page.getTranslationY() < parkedShift - 1f);
+         int midStatusAlpha =
+                 android.graphics.Color.alpha(mActivity.getWindow().getStatusBarColor());
+         assertTrue("midStatusAlpha=" + midStatusAlpha, midStatusAlpha > 0 && midStatusAlpha < 255);
+@@ -5196,11 +5211,15 @@ public class BareVerticalTabsDrawerUnitTest {
+         mDrawer.finishAnimationForTesting();
+         ShadowLooper.idleMainLooper();
+         assertTrue(mDrawer.isOpen());
+-        assertEquals(expectedShift, page.getTranslationY(), 1f);
++        float openShift = expectedPageShift(page);
++        assertTrue("openShift=" + openShift, openShift > 1f);
++        assertEquals(openShift, page.getTranslationY(), 1f);
+         assertTrue(page.getClipToOutline());
+         View backdrop = content().findViewWithTag("page_card_backdrop");
+         assertNotNull(backdrop);
+         assertEquals(1f, backdrop.getAlpha(), 0.001f);
++        assertTrue(backdrop.getTranslationY() <= 0.5f);
++        assertTrue(backdrop.getScaleY() >= 1f);
+         assertEquals(
+                 android.graphics.Color.TRANSPARENT, mActivity.getWindow().getStatusBarColor());
+         assertTrue(mDrawer.toolbarSceneSuppressedForTesting());
+@@ -5231,11 +5250,15 @@ public class BareVerticalTabsDrawerUnitTest {
+         android.widget.ImageView shield = new android.widget.ImageView(mActivity);
+         pullOpenOnABar(bar, shield, 0.004f, 0.2f);
+ 
+-        float expectedShift = expectedPageShift(px(32));
++        // Fix 3 shifts the opening card down by its scaled side gap rather than up into the status bar.
++        float expectedShift = expectedPageShift(page);
++        assertTrue("expectedShift=" + expectedShift, expectedShift > 1f);
+         assertEquals(expectedShift, page.getTranslationY(), 1f);
+         View backdrop = content().findViewWithTag("page_card_backdrop");
+         assertNotNull(backdrop);
+         assertEquals(1f, backdrop.getAlpha(), 0.001f);
++        assertTrue(backdrop.getTranslationY() <= 0.5f);
++        assertTrue(backdrop.getScaleY() >= 1f);
+         assertEquals(
+                 android.graphics.Color.TRANSPARENT, mActivity.getWindow().getStatusBarColor());
+         assertTrue(page.getClipToOutline());
+@@ -6572,6 +6595,256 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    private int statusBarHeightForTesting() {
++        int id = mActivity.getResources().getIdentifier("status_bar_height", "dimen", "android");
++        return id > 0 ? mActivity.getResources().getDimensionPixelSize(id) : 0;
++    }
++
++    private float pageCardVisualTopOnScreen(View page) {
++        int[] parentAt = new int[2];
++        ((View) page.getParent()).getLocationOnScreen(parentAt);
++        float layoutTop = parentAt[1] + page.getTop();
++        return layoutTop + page.getTranslationY() + page.getPivotY() * (1f - page.getScaleY());
++    }
++
++    private float pageCardSideGap(View page) {
++        return page.getWidth() * (1f - page.getScaleX()) * 0.5f;
++    }
++
++    @Test
++    public void testPageCardSitsBelowStatusBarWithEqualTopAndSideGapsFromProgressZeroToFull() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        int statusBar = statusBarHeightForTesting();
++        assertTrue("statusBar=" + statusBar, statusBar > 0);
++        View page = attachPageWithTopMargin(statusBar);
++        try {
++            mDrawer.beginToolbarPull();
++            layoutOverlay(content(), 1080, 2000);
++            assertEquals(statusBar, page.getTop());
++            assertEquals(1080, page.getWidth());
++
++            mDrawer.applyProgressForTesting(0f);
++            float restingTop = pageCardVisualTopOnScreen(page);
++            assertEquals(0f, page.getTranslationY(), 0.5f);
++            assertTrue("restingTop=" + restingTop + " statusBar=" + statusBar, restingTop >= statusBar);
++
++            float prevTop = restingTop;
++            for (float p :
++                    new float[] {0.03f, 0.10f, 0.25f, BareTabSheetSnap.HALF_RATIO, 0.75f, 1.0f}) {
++                mDrawer.applyProgressForTesting(p);
++                float visualTop = pageCardVisualTopOnScreen(page);
++                float sideGap = pageCardSideGap(page);
++                assertTrue("p=" + p + " sideGap=" + sideGap, sideGap > 0f);
++                assertTrue(
++                        "p=" + p + " visualTop=" + visualTop + " prevTop=" + prevTop,
++                        visualTop > prevTop);
++                assertTrue(
++                        "p=" + p + " top=" + visualTop + " min=" + (statusBar + sideGap),
++                        visualTop >= statusBar + sideGap - 1f);
++                assertEquals("p=" + p + " top/side gap", sideGap, visualTop - restingTop, 1f);
++                if (p < 0.05f) {
++                    assertTrue(
++                            "no frame-1 jump at p=" + p + " delta=" + (visualTop - restingTop),
++                            visualTop - restingTop < 5f);
++                }
++                prevTop = visualTop;
++            }
++
++            mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
++            float halfGap = pageCardSideGap(page);
++            assertEquals(1080f * 0.05f * 0.5f, halfGap, 1f);
++            assertTrue(pageCardVisualTopOnScreen(page) >= statusBar + halfGap - 1f);
++            assertEquals(halfGap, pageCardVisualTopOnScreen(page) - restingTop, 1f);
++            assertTrue(page.getClipToOutline());
++            assertEquals(0, mDrawer.pageTopInsetForTesting());
++
++            mDrawer.applyProgressForTesting(1.0f);
++            float fullGap = pageCardSideGap(page);
++            assertTrue("fullGap=" + fullGap + " halfGap=" + halfGap, fullGap > halfGap);
++            assertTrue(pageCardVisualTopOnScreen(page) >= statusBar + fullGap - 1f);
++            assertEquals(fullGap, pageCardVisualTopOnScreen(page) - restingTop, 1f);
++
++            prevTop = pageCardVisualTopOnScreen(page);
++            for (float p :
++                    new float[] {0.75f, BareTabSheetSnap.HALF_RATIO, 0.25f, 0.10f, 0.03f, 0f}) {
++                mDrawer.applyProgressForTesting(p);
++                float visualTop = pageCardVisualTopOnScreen(page);
++                assertTrue(
++                        "close p=" + p + " visualTop=" + visualTop + " prevTop=" + prevTop,
++                        visualTop < prevTop);
++                prevTop = visualTop;
++            }
++            assertEquals(restingTop, prevTop, 0.5f);
++            assertEquals(0f, page.getTranslationY(), 0.5f);
++        } finally {
++            if (mDrawer.isOpen()) {
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++        }
++    }
++
++    @Test
++    public void testEdgeToEdgePageCardEasesBelowStatusBarWithoutFrameOneJump() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        int statusBar = statusBarHeightForTesting();
++        assertTrue("statusBar=" + statusBar, statusBar > 0);
++        View page = attachPage();
++        mActivity.getWindow().setStatusBarColor(0xFF112233);
++        try {
++            mDrawer.beginToolbarPull();
++            layoutOverlay(content(), 1080, 2000);
++            assertEquals(0, page.getTop());
++            assertEquals(1080, page.getWidth());
++
++            mDrawer.applyProgressForTesting(0f);
++            float restingTop = pageCardVisualTopOnScreen(page);
++            assertEquals(0f, page.getTranslationY(), 0.5f);
++
++            float prevTop = restingTop;
++            for (float p :
++                    new float[] {0.05f, 0.15f, 0.30f, BareTabSheetSnap.HALF_RATIO, 0.75f, 1.0f}) {
++                mDrawer.applyProgressForTesting(p);
++                float visualTop = pageCardVisualTopOnScreen(page);
++                assertTrue(
++                        "p=" + p + " visualTop=" + visualTop + " prevTop=" + prevTop,
++                        visualTop > prevTop);
++                if (p < 0.06f) {
++                    assertTrue(
++                            "no jump at p=" + p + " delta=" + (visualTop - restingTop),
++                            visualTop - restingTop < statusBar * 0.5f);
++                }
++                prevTop = visualTop;
++            }
++
++            float expectedBaseTop = Math.max(restingTop, (float) statusBar);
++            mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
++            float halfGap = pageCardSideGap(page);
++            float halfTop = pageCardVisualTopOnScreen(page);
++            assertTrue("halfTop=" + halfTop, halfTop >= statusBar + halfGap - 1f);
++            assertEquals(expectedBaseTop + halfGap, halfTop, 1f);
++
++            mDrawer.applyProgressForTesting(1.0f);
++            float fullGap = pageCardSideGap(page);
++            float fullTop = pageCardVisualTopOnScreen(page);
++            assertTrue("fullTop=" + fullTop, fullTop >= statusBar + fullGap - 1f);
++            assertEquals(expectedBaseTop + fullGap, fullTop, 1f);
++
++            View backdrop = content().findViewWithTag("page_card_backdrop");
++            assertNotNull(backdrop);
++            assertEquals(View.VISIBLE, backdrop.getVisibility());
++            assertEquals(1f, backdrop.getAlpha(), 0.02f);
++            assertTrue(backdrop.getTranslationY() <= 0.5f);
++            assertTrue(backdrop.getScaleY() >= 1f);
++            assertEquals(
++                    android.graphics.Color.TRANSPARENT, mActivity.getWindow().getStatusBarColor());
++        } finally {
++            if (mDrawer.isOpen()) {
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++        }
++    }
++
++    @Test
++    public void testTabButtonTapOpenAndCloseKeepPageCardBelowStatusBarWithConsistentBackdrop() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        int statusBar = statusBarHeightForTesting();
++        assertTrue("statusBar=" + statusBar, statusBar > 0);
++        View existing = mActivity.findViewById(org.chromium.chrome.R.id.compositor_view_holder);
++        if (existing != null && existing.getParent() instanceof ViewGroup oldParent) {
++            oldParent.removeView(existing);
++        }
++        FrameLayout wrapper = new FrameLayout(mActivity);
++        View page = new View(mActivity);
++        page.setId(org.chromium.chrome.R.id.compositor_view_holder);
++        wrapper.addView(
++                page,
++                new FrameLayout.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++        FrameLayout.LayoutParams wrapperParams =
++                new FrameLayout.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
++        wrapperParams.topMargin = statusBar;
++        content().addView(wrapper, wrapperParams);
++        boolean clipBefore = wrapper.getClipChildren();
++        boolean padBefore = wrapper.getClipToPadding();
++        mActivity.getWindow().setStatusBarColor(0xFF112233);
++        try {
++            mDrawer.open();
++            layoutOverlay(content(), 1080, 2000);
++            assertEquals(0, page.getTop());
++            assertEquals(statusBar, wrapper.getTop());
++            assertEquals(1080, page.getWidth());
++
++            float restingTop = pageCardVisualTopOnScreen(page);
++            assertEquals(0f, page.getTranslationY(), 0.5f);
++            assertTrue("restingTop=" + restingTop, restingTop >= statusBar);
++
++            for (int i = 0; i < 300 && mDrawer.sheetSpringRunningForTesting(); i++) {
++                mDrawer.stepSheetSpringForTesting(0.016f);
++                float visualTop = pageCardVisualTopOnScreen(page);
++                assertTrue(
++                        "open step=" + i + " visualTop=" + visualTop + " resting=" + restingTop,
++                        visualTop >= restingTop - 0.5f);
++            }
++            assertFalse(mDrawer.sheetSpringRunningForTesting());
++            assertEquals(BareTabSheetSnap.HALF_RATIO, mDrawer.progressForTesting(), 0.01f);
++
++            float halfGap = pageCardSideGap(page);
++            float halfTop = pageCardVisualTopOnScreen(page);
++            assertEquals(1080f * 0.05f * 0.5f, halfGap, 1f);
++            assertTrue("halfTop=" + halfTop, halfTop >= statusBar + halfGap - 1f);
++            assertEquals(restingTop + halfGap, halfTop, 1f);
++            assertTrue(page.getClipToOutline());
++
++            View backdrop = wrapper.findViewWithTag("page_card_backdrop");
++            assertNotNull(backdrop);
++            assertEquals(View.VISIBLE, backdrop.getVisibility());
++            assertEquals(1f, backdrop.getAlpha(), 0.02f);
++            assertEquals(-(float) statusBar, backdrop.getTranslationY(), 1f);
++            assertTrue("backdrop scaleY=" + backdrop.getScaleY(), backdrop.getScaleY() > 1f);
++            assertFalse(wrapper.getClipChildren());
++            assertFalse(wrapper.getClipToPadding());
++            assertEquals(
++                    android.graphics.Color.TRANSPARENT, mActivity.getWindow().getStatusBarColor());
++
++            mDrawer.close();
++            for (int i = 0; i < 300 && mDrawer.sheetSpringRunningForTesting(); i++) {
++                mDrawer.stepSheetSpringForTesting(0.016f);
++                float visualTop = pageCardVisualTopOnScreen(page);
++                assertTrue(
++                        "close step=" + i + " visualTop=" + visualTop + " resting=" + restingTop,
++                        visualTop >= restingTop - 0.5f);
++            }
++            assertFalse(mDrawer.sheetSpringRunningForTesting());
++            mDrawer.flushCloseHandoffForTesting();
++            ShadowLooper.idleMainLooper();
++            assertEquals(0f, page.getTranslationY(), 0.5f);
++            assertEquals(1f, page.getScaleX(), 0.001f);
++            assertFalse(page.getClipToOutline());
++            assertEquals(0f, backdrop.getTranslationY(), 0.5f);
++            assertEquals(1f, backdrop.getScaleY(), 0.01f);
++            assertEquals(clipBefore, wrapper.getClipChildren());
++            assertEquals(padBefore, wrapper.getClipToPadding());
++            assertEquals(0xFF112233, mActivity.getWindow().getStatusBarColor());
++        } finally {
++            if (mDrawer.isOpen()) {
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++            if (wrapper.getParent() instanceof ViewGroup parent) {
++                parent.removeView(wrapper);
++            }
++        }
++    }
++
+     private void settleSheetSpring() {
+         for (int i = 0; i < 300; i++) {
+             if (!mDrawer.sheetSpringRunningForTesting()) return;
+-- 
+2.34.1
+
