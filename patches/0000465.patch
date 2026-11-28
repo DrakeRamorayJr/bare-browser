@@ -1,0 +1,334 @@
+From 38b8a2f71a3a53e065903f3748a5e5f3e73d8313 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:12:06 +0000
+Subject: [PATCH] Bare: keep the page dim off the bottom bar through the sheet
+ close
+
+The close hand-off keeps the page-card scrim and backdrop up across the reveal. Both still covered the bottom toolbar, so the bar band and the plus region jumped lighter in one frame when the real chrome was shown.
+
+The scrim and the backdrop now stop at the top of that chrome for the whole hand-off, including the parked frame, and the top-strip shade cannot extend down into it. The page translation, the top-strip fade and the button-row fade are unchanged.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  | 104 +++++++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 153 ++++++++++++++++++
+ 2 files changed, 251 insertions(+), 6 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 8ee8ddf..425ef3c 100755
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -2484,9 +2484,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 && scrim.getLayoutParams() instanceof FrameLayout.LayoutParams params)) {
+             return;
+         }
+-        if (params.bottomMargin == mSheetBottomLift) return;
+-        params.bottomMargin = mSheetBottomLift;
+-        scrim.setLayoutParams(params);
++        keepScrimOffBottomChrome(scrim, params);
+     }
+ 
+     /**
+@@ -3686,6 +3684,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             scrim.setBackgroundColor(Color.BLACK);
+             scrim.setAlpha(dim * PAGE_DIM_ALPHA);
+             placeSheetScrim(scrim, false);
++            // The reveal shows the real bar under this scrim. Keep the scrim off that
++            // bar on the parked frame too, or the band and the + lighten in one frame.
++            if (scrim.getLayoutParams() instanceof FrameLayout.LayoutParams params) {
++                keepScrimOffBottomChrome(scrim, params);
++            }
+         }
+         rememberStatusBar();
+         View page = mActivity.findViewById(R.id.compositor_view_holder);
+@@ -3832,11 +3835,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             mBackdropClipW = -1;
+             mBackdropClipB = -1;
+         }
++        int inset = backdropBottomClearance(backdrop);
+         boolean cover =
+                 isSheetChrome()
+                         && !sheetFromTop()
+                         && (mProgress > 0.001f || pageCardHandoffWanted())
+-                        && mBottomInset > 0;
++                        && inset > 0;
+         if (!cover) {
+             if (mBackdropClipW != 0) {
+                 mBackdropClipW = 0;
+@@ -3851,14 +3855,94 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             if (width <= 0) width = parent.getWidth();
+             if (height <= 0) height = parent.getHeight();
+         }
+-        if (width <= 0 || height <= mBottomInset) return;
+-        int bottom = height - mBottomInset;
++        if (width <= 0 || height <= inset) return;
++        int bottom = height - inset;
+         if (mBackdropClipW == width && mBackdropClipB == bottom) return;
+         mBackdropClipW = width;
+         mBackdropClipB = bottom;
+         backdrop.setClipBounds(new Rect(0, 0, width, bottom));
+     }
+ 
++    /**
++     * Bottom margin of the sheet scrim. While the sheet is up this is the address-bar
++     * lift. Across the close hand-off it grows so the scrim ends at the top of the real
++     * bottom chrome. The ghost cover is not used: its top drops on the reveal frame.
++     */
++    private void keepScrimOffBottomChrome(View scrim, FrameLayout.LayoutParams params) {
++        int margin = scrimBottomMargin();
++        if (params.bottomMargin == margin) return;
++        params.bottomMargin = margin;
++        scrim.setLayoutParams(params);
++    }
++
++    private int scrimBottomMargin() {
++        int margin = Math.max(0, mSheetBottomLift);
++        if (!pageCardHandoffWanted()) return margin;
++        FrameLayout root = mRoot;
++        if (root == null || root.getHeight() <= 0) return margin;
++        int top = bottomChromeTopOnScreen(root);
++        if (top < 0) return margin;
++        int[] rootAt = new int[2];
++        root.getLocationOnScreen(rootAt);
++        int span = rootAt[1] + root.getHeight() - top;
++        if (span > margin && span < root.getHeight()) return span;
++        return margin;
++    }
++
++    /**
++     * Nav inset while the sheet is open. Across the close hand-off, also the real bottom
++     * chrome, so the backdrop is already clear of the bar on the parked frame. The reveal
++     * then shows that bar without a one-frame change in the band or the + region.
++     */
++    private int backdropBottomClearance(View backdrop) {
++        int clearance = Math.max(0, mBottomInset);
++        if (!pageCardHandoffWanted()) return clearance;
++        if (!(backdrop.getParent() instanceof View parent) || parent.getHeight() <= 0) {
++            return clearance;
++        }
++        int top = bottomChromeTopOnScreen(parent);
++        if (top < 0) return clearance;
++        int[] parentAt = new int[2];
++        parent.getLocationOnScreen(parentAt);
++        int span = parentAt[1] + parent.getHeight() - top;
++        if (span > clearance && span < parent.getHeight()) return span;
++        return clearance;
++    }
++
++    /**
++     * Screen y of the top of the location bar, the toolbar, or the five-button row, when
++     * that bar sits in the lower third of {@code host}. A full-screen container is not
++     * bottom chrome. Returns -1 when none of those bars qualifies.
++     */
++    private int bottomChromeTopOnScreen(@Nullable View host) {
++        if (host == null || host.getHeight() <= 0 || !host.isAttachedToWindow()) return -1;
++        int[] hostAt = new int[2];
++        host.getLocationOnScreen(hostAt);
++        int hostBottom = hostAt[1] + host.getHeight();
++        int lower = hostAt[1] + (host.getHeight() * 2) / 3;
++        int top = hostBottom;
++        FrameLayout sheet = mRoot;
++        int[] ids =
++                new int[] {
++                    R.id.location_bar,
++                    R.id.toolbar,
++                    R.id.control_container,
++                    org.chromium.chrome.browser.ui.bottombar.R.id.bottom_bar_container
++                };
++        int[] at = new int[2];
++        for (int id : ids) {
++            View bar = mActivity.findViewById(id);
++            if (bar == null || bar.getHeight() <= 0 || !bar.isAttachedToWindow()) continue;
++            if (bar.getVisibility() == View.GONE) continue;
++            if (sheet != null && isInside(bar, sheet)) continue;
++            bar.getLocationOnScreen(at);
++            if (at[1] < lower || at[1] >= hostBottom) continue;
++            if (at[1] < top) top = at[1];
++        }
++        if (top >= hostBottom) return -1;
++        return top;
++    }
++
+     private void hidePageBackdrop() {
+         if (mPageBackdrop == null) return;
+         mPageBackdrop.setTranslationY(0f);
+@@ -3954,6 +4038,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         int[] loc = new int[2];
+         root.getLocationOnScreen(loc);
+         int height = Math.max(0, loc[1]);
++        // The shade is the strip above the sheet. Never let it run down over the bar.
++        int chromeTop = bottomChromeTopOnScreen(decor);
++        if (chromeTop >= 0) {
++            int[] decorAt = new int[2];
++            decor.getLocationOnScreen(decorAt);
++            int limit = chromeTop - decorAt[1];
++            if (limit >= 0 && height > limit) height = limit;
++        }
+         ViewGroup.LayoutParams lp = mPageShade.getLayoutParams();
+         if (lp.height != height) {
+             lp.height = height;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 87774c4..f2ce8df 100755
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -5667,6 +5667,159 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    /**
++     * The page scrim and backdrop stay off the location bar and the + row from the parked
++     * frame through the reveal, so neither region changes luminance on that frame. While
++     * the sheet is open the scrim still fills the overlay.
++     */
++    @Test
++    public void testCloseHandoffPageDimStaysOffTheBottomBarAcrossTheReveal() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        View page = attachPage();
++        try {
++            View root = layOutStackedBottomBar(37, 0.05f);
++            mDrawer.applyProgressForTesting(1f);
++            layoutOverlay(root, px(400), px(800));
++            mDrawer.applyProgressForTesting(1f);
++            layoutOverlay(root, px(400), px(800));
++
++            View scrim = sheetScrim();
++            View backdrop = content().findViewWithTag("page_card_backdrop");
++            View bar = mActivity.findViewById(org.chromium.chrome.R.id.location_bar);
++            View buttons = mActivity.findViewById(BareVerticalTabsDrawer.bottomBarIdForTesting());
++            assertNotNull(backdrop);
++            FrameLayout.LayoutParams openScrim = (FrameLayout.LayoutParams) scrim.getLayoutParams();
++            assertEquals(0, openScrim.bottomMargin);
++            assertTrue(scrimBottomOnScreen(scrim) > viewTopOnScreen(bar));
++            android.graphics.Rect openClip = backdrop.getClipBounds();
++            assertNotNull(openClip);
++            assertTrue(clipBottomOnScreen(backdrop) > viewTopOnScreen(bar));
++
++            startTheClose();
++            mDrawer.endAnimationForTesting();
++            int parkedScrimBottom = scrimBottomOnScreen(scrim);
++            int parkedClipBottom = clipBottomOnScreen(backdrop);
++            float parkedScrimAlpha = scrim.getAlpha();
++            float parkedBackdropAlpha = backdrop.getAlpha();
++            float parkedPageY = page.getTranslationY();
++            assertTrue("scrimAlpha=" + parkedScrimAlpha, parkedScrimAlpha > 0.2f);
++            assertEquals(1f, parkedBackdropAlpha, 0.001f);
++            assertPageDimClearsBottomChrome(scrim, backdrop, bar, buttons);
++
++            mDrawer.revealCloseHandoffForTesting();
++            assertEquals(parkedScrimBottom, scrimBottomOnScreen(scrim));
++            assertEquals(parkedClipBottom, clipBottomOnScreen(backdrop));
++            assertEquals(parkedScrimAlpha, scrim.getAlpha(), 0.001f);
++            assertEquals(parkedBackdropAlpha, backdrop.getAlpha(), 0.001f);
++            assertEquals(parkedPageY, page.getTranslationY(), 0.001f);
++            assertPageDimClearsBottomChrome(scrim, backdrop, bar, buttons);
++
++            mDrawer.setCloseHandoffFadeForTesting(0.5f);
++            assertTrue(scrim.getAlpha() < parkedScrimAlpha);
++            assertTrue(backdrop.getAlpha() < parkedBackdropAlpha);
++            assertEquals(parkedScrimBottom, scrimBottomOnScreen(scrim));
++            assertEquals(parkedClipBottom, clipBottomOnScreen(backdrop));
++            assertPageDimClearsBottomChrome(scrim, backdrop, bar, buttons);
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    /**
++     * The top-strip shade stays the strip above the sheet across the reveal, and that
++     * strip does not reach the bottom bar.
++     */
++    @Test
++    public void testCloseHandoffTopStripShadeStaysAboveTheBottomBar() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        attachPage();
++        try {
++            View root = layOutStackedBottomBar(37, 0.05f);
++            mDrawer.applyProgressForTesting(1f);
++            layoutOverlay(root, px(400), px(800));
++            mDrawer.applyProgressForTesting(1f);
++            layoutOverlay(root, px(400), px(800));
++            startTheClose();
++            mDrawer.endAnimationForTesting();
++
++            View bar = mActivity.findViewById(org.chromium.chrome.R.id.location_bar);
++            int[] rootAt = new int[2];
++            root.getLocationOnScreen(rootAt);
++            int strip = Math.max(0, rootAt[1]);
++            View shade = mActivity.getWindow().getDecorView().findViewWithTag("page_dim_shade");
++            assertShadeIsTheTopStrip(shade, strip, viewTopOnScreen(bar));
++            float parkedAlpha = shade == null ? 0f : shade.getAlpha();
++
++            mDrawer.revealCloseHandoffForTesting();
++            shade = mActivity.getWindow().getDecorView().findViewWithTag("page_dim_shade");
++            assertShadeIsTheTopStrip(shade, strip, viewTopOnScreen(bar));
++            if (shade != null) assertEquals(parkedAlpha, shade.getAlpha(), 0.001f);
++
++            mDrawer.setCloseHandoffFadeForTesting(0.5f);
++            shade = mActivity.getWindow().getDecorView().findViewWithTag("page_dim_shade");
++            assertShadeIsTheTopStrip(shade, strip, viewTopOnScreen(bar));
++            if (strip > 0 && shade != null && parkedAlpha > 0.05f) {
++                assertTrue(shade.getAlpha() < parkedAlpha);
++            }
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    private void assertPageDimClearsBottomChrome(
++            View scrim, View backdrop, View bar, View buttons) {
++        int barTop = viewTopOnScreen(bar);
++        int buttonTop = viewTopOnScreen(buttons);
++        int scrimBottom = scrimBottomOnScreen(scrim);
++        int clipBottom = clipBottomOnScreen(backdrop);
++        assertTrue("scrimBottom=" + scrimBottom + " barTop=" + barTop, scrimBottom <= barTop);
++        assertTrue(
++                "scrimBottom=" + scrimBottom + " buttonTop=" + buttonTop, scrimBottom <= buttonTop);
++        assertTrue("clipBottom=" + clipBottom + " barTop=" + barTop, clipBottom <= barTop);
++        assertTrue(
++                "clipBottom=" + clipBottom + " buttonTop=" + buttonTop, clipBottom <= buttonTop);
++    }
++
++    private void assertShadeIsTheTopStrip(View shade, int strip, int barTop) {
++        if (strip == 0) {
++            if (shade != null && shade.getVisibility() == View.VISIBLE) {
++                assertEquals(0, shade.getLayoutParams().height);
++            }
++            return;
++        }
++        assertNotNull(shade);
++        assertEquals(strip, shade.getLayoutParams().height);
++        int[] decorAt = new int[2];
++        ((View) shade.getParent()).getLocationOnScreen(decorAt);
++        int shadeBottom = decorAt[1] + shade.getLayoutParams().height;
++        assertTrue("shadeBottom=" + shadeBottom + " barTop=" + barTop, shadeBottom <= barTop);
++    }
++
++    private int scrimBottomOnScreen(View scrim) {
++        View parent = (View) scrim.getParent();
++        int[] at = new int[2];
++        parent.getLocationOnScreen(at);
++        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) scrim.getLayoutParams();
++        return at[1] + parent.getHeight() - params.bottomMargin;
++    }
++
++    private int clipBottomOnScreen(View backdrop) {
++        android.graphics.Rect clip = backdrop.getClipBounds();
++        assertNotNull(clip);
++        View parent = (View) backdrop.getParent();
++        int[] at = new int[2];
++        parent.getLocationOnScreen(at);
++        return at[1] + clip.bottom;
++    }
++
++    private int viewTopOnScreen(View view) {
++        int[] at = new int[2];
++        view.getLocationOnScreen(at);
++        return at[1];
++    }
++
+     private void settleSheetSpring() {
+         for (int i = 0; i < 300; i++) {
+             if (!mDrawer.sheetSpringRunningForTesting()) return;
+-- 
+2.43.0
+
