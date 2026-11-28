@@ -1,22 +1,31 @@
-From f7764fd42a4d08ecc01133e19a480a157f0f70c1 Mon Sep 17 00:00:00 2001
+From c441708cccdcdcf3a22100f287729805d9326136 Mon Sep 17 00:00:00 2001
 From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
-Date: Sat, 28 Nov 2026 17:07:45 +0000
+Date: Sat, 28 Nov 2026 17:17:48 +0000
 Subject: [PATCH] Bare: keep the page card off the bottom bar through the sheet
  close
 
 The close hand-off keeps the page card up and eases it back over the fade, with the compositor toolbar texture held off until the last frame. The bar cover is clear by 60% of that fade and the button row is still fading in, so under the bottom chrome the card showed through: its own content lines and a copy of the pill, in a different luminance than the real bar. The band and the plus region stepped in one frame when the real chrome came back.
 
-From the parked frame through the whole fade, the card is now clipped, in its own coordinates, at the top of the bottom chrome, and an opaque patch in the bar cover colour sits directly above the page and under the bar views from that line down. The line is the highest of the bar views and the drawn bar cover, so the scrim, the backdrop clip and the top-strip shade stop at the same place. The page translation, scale, scrim, top-strip shade and button-row fade are unchanged.
+From the parked frame through the whole fade, the card is now clipped, in its own coordinates, at the top of the bottom chrome, and an opaque patch in the bar cover colour sits directly above the page and under the bar views from that line down. The line is the highest of the bar views and the top of the bar cover without its ghost-frame lift, so the scrim, the backdrop clip and the top-strip shade stop at the same place on the parked frame, the reveal and every fade frame. The page translation, scale, scrim, top-strip shade and button-row fade are unchanged.
 ---
- .../browser/bare/BareVerticalTabsDrawer.java  | 232 +++++++++++++-
- .../bare/BareVerticalTabsDrawerUnitTest.java  | 294 ++++++++++++++++++
- 2 files changed, 520 insertions(+), 6 deletions(-)
+ .../browser/bare/BareVerticalTabsDrawer.java  | 236 +++++++++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 289 ++++++++++++++++++
+ 2 files changed, 519 insertions(+), 6 deletions(-)
 
 diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-index 8ee8ddf..975e15d 100755
+index 8ee8ddf..ad7abe8 100755
 --- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-@@ -544,6 +544,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -385,6 +385,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private @Nullable TextView mMorphFromText;
+     /** Opaque stand-in for the real address pill while the morph is the only pill. */
+     private @Nullable View mBottomBarCover;
++    /** Screen top of the bar cover without the ghost-frame lift, or -1 when not measured. */
++    private int mCoverBaseTopOnScreen = -1;
+     /** Fades the five-button row. That row ignores view alpha. */
+     private @Nullable View mBottomButtonCover;
+     private boolean mBottomBarVisHeld;
+@@ -544,6 +546,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
      private @ColorInt int mStatusBarScrimColor = Color.TRANSPARENT;
      // Page under a bottom sheet: scaled, rounded, with a black surround behind it.
      private @Nullable View mPageBackdrop;
@@ -30,7 +39,7 @@ index 8ee8ddf..975e15d 100755
      private @Nullable View mPageParentPainted;
      private @Nullable Drawable mHeldPageParentBackground;
      private boolean mPageParentColorSet;
-@@ -1363,6 +1370,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1363,6 +1372,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                  && mPageShade.getAlpha() > 0f) {
              return true;
          }
@@ -40,7 +49,7 @@ index 8ee8ddf..975e15d 100755
          if (mPageBackdrop != null
                  && mPageBackdrop.getVisibility() == View.VISIBLE
                  && mPageBackdrop.getAlpha() > 0f) {
-@@ -1407,6 +1417,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1407,6 +1419,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              mStatusBarIconLatched = false;
              mStatusBarSampledDim = -1f;
              hidePageBackdrop();
@@ -48,7 +57,7 @@ index 8ee8ddf..975e15d 100755
              if (mPageShade != null) {
                  mPageShade.setAlpha(0f);
                  mPageShade.setVisibility(View.GONE);
-@@ -2484,9 +2495,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -2484,9 +2497,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                  && scrim.getLayoutParams() instanceof FrameLayout.LayoutParams params)) {
              return;
          }
@@ -59,7 +68,7 @@ index 8ee8ddf..975e15d 100755
      }
  
      /**
-@@ -3634,6 +3643,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3634,6 +3645,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              restorePageCard();
              return;
          }
@@ -67,7 +76,7 @@ index 8ee8ddf..975e15d 100755
          rememberStatusBar();
          View page = mActivity.findViewById(R.id.compositor_view_holder);
          float shift = mHaveSavedPageTranslation ? mSavedPageTranslationY : 0f;
-@@ -3686,6 +3696,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3686,6 +3698,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              scrim.setBackgroundColor(Color.BLACK);
              scrim.setAlpha(dim * PAGE_DIM_ALPHA);
              placeSheetScrim(scrim, false);
@@ -79,7 +88,7 @@ index 8ee8ddf..975e15d 100755
          }
          rememberStatusBar();
          View page = mActivity.findViewById(R.id.compositor_view_holder);
-@@ -3707,6 +3722,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3707,6 +3724,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              ensurePageBackdrop(page, dim);
              if (mPageBackdrop != null) mPageBackdrop.setAlpha(handoff);
              placePageBackdrop(shift);
@@ -87,7 +96,7 @@ index 8ee8ddf..975e15d 100755
          }
          mPageDim = dim;
          mPageCardArmed = true;
-@@ -3732,6 +3748,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3732,6 +3750,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          mPageShade = null;
          detachView(mPageBackdrop);
          mPageBackdrop = null;
@@ -99,7 +108,7 @@ index 8ee8ddf..975e15d 100755
          restorePageParentGap();
          mBackdropClipView = null;
          mBackdropClipW = -1;
-@@ -3832,11 +3853,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3832,11 +3855,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              mBackdropClipW = -1;
              mBackdropClipB = -1;
          }
@@ -113,7 +122,7 @@ index 8ee8ddf..975e15d 100755
          if (!cover) {
              if (mBackdropClipW != 0) {
                  mBackdropClipW = 0;
-@@ -3851,14 +3873,204 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3851,14 +3875,204 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              if (width <= 0) width = parent.getWidth();
              if (height <= 0) height = parent.getHeight();
          }
@@ -203,15 +212,15 @@ index 8ee8ddf..975e15d 100755
 +            if (at[1] < lower || at[1] >= hostBottom) continue;
 +            if (at[1] < top) top = at[1];
 +        }
-+        // The close bar cover is what hides the card there, and its top is the one rect
-+        // known to be drawn. Whatever the views above report, never start below it.
++        // The close bar cover is what hides the card there, so never start below its top.
++        // The ghost-frame lift is left out: it is gone on the reveal frame.
 +        View cover = mBottomBarCover;
 +        if (cover != null
 +                && cover.getVisibility() == View.VISIBLE
-+                && cover.getHeight() > 0
-+                && cover.isAttachedToWindow()) {
-+            cover.getLocationOnScreen(at);
-+            if (at[1] >= lower && at[1] < hostBottom && at[1] < top) top = at[1];
++                && cover.isAttachedToWindow()
++                && mCoverBaseTopOnScreen >= lower
++                && mCoverBaseTopOnScreen < top) {
++            top = mCoverBaseTopOnScreen;
 +        }
 +        if (top >= hostBottom) return -1;
 +        return top;
@@ -320,7 +329,7 @@ index 8ee8ddf..975e15d 100755
      private void hidePageBackdrop() {
          if (mPageBackdrop == null) return;
          mPageBackdrop.setTranslationY(0f);
-@@ -3954,6 +4166,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3954,6 +4168,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          int[] loc = new int[2];
          root.getLocationOnScreen(loc);
          int height = Math.max(0, loc[1]);
@@ -335,11 +344,27 @@ index 8ee8ddf..975e15d 100755
          ViewGroup.LayoutParams lp = mPageShade.getLayoutParams();
          if (lp.height != height) {
              lp.height = height;
+@@ -7115,6 +7337,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             if (closePath) {
+                 top = Math.min(top, toolbarTopInRoot(root, bar, barAt[1], rootAt[1]));
+             }
++            mCoverBaseTopOnScreen = rootAt[1] + top;
+             if (mGhostCoverFrames > 0) {
+                 // One recorded frame showed the real pill one bar above the morph.
+                 // The window already includes that y. The cover did not.
+@@ -7124,6 +7347,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         } else {
+             coverH = Math.max(mBarHeightPx, mSheetBottomLift);
+             top = root.getHeight() - coverH;
++            mCoverBaseTopOnScreen = -1;
+         }
+         if (coverH < 1) coverH = Math.max(1, mBarHeightPx);
+         if (top < 0) {
 diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-index 87774c4..b97db87 100755
+index 87774c4..861b778 100755
 --- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 +++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-@@ -5667,6 +5667,300 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -5667,6 +5667,295 @@ public class BareVerticalTabsDrawerUnitTest {
          }
      }
  
@@ -565,11 +590,6 @@ index 87774c4..b97db87 100755
 +        int top = Math.min(viewTopOnScreen(bar), viewTopOnScreen(buttons));
 +        assertTrue(
 +                "fillTop=" + fillTopOnScreen(fill) + " top=" + top, fillTopOnScreen(fill) <= top);
-+        if (cover.getVisibility() == View.VISIBLE && cover.getHeight() > 0) {
-+            assertTrue(
-+                    "fillTop=" + fillTopOnScreen(fill) + " coverTop=" + viewTopOnScreen(cover),
-+                    fillTopOnScreen(fill) <= viewTopOnScreen(cover));
-+        }
 +        assertEquals(parent.getHeight(), fill.getClipBounds().bottom);
 +        assertEquals(parent.getWidth(), fill.getClipBounds().right);
 +        assertTrue(fillTopOnScreen(fill) > viewTopOnScreen(parent));
