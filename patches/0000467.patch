@@ -1,0 +1,327 @@
+From b0db6c43ae995de5d73be7967d6a5e6ecdfa5d2b Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:29:45 +0000
+Subject: [PATCH] Bare: let the bottom tab sheet reach the bottom edge of the
+ screen
+
+While the bottom tab sheet was pulled up, the strip under it at the bottom of
+the screen showed the dimmed page instead of the sheet. With the frosted glass
+sheet it stayed that way when the sheet was open. A black or dark band sat
+between the sheet and the navigation area, and under it the dimmed page.
+
+The sheet's root, and the glass window, ended at the top of the navigation
+inset, so nothing of the sheet was drawn below it. The navigation bar colour
+was blended from the saved colour, which is transparent black when the app
+draws edge to edge, so the strip stayed dark until the sheet reached half
+height. The inset itself was taken as the larger of the real inset and the
+three button navigation bar height, so with gesture navigation the glass
+window ended about 40px higher still.
+
+Once the button row has slid off, the sheet root and the glass window now
+reach the bottom of the screen. The glass window no longer fits the
+navigation inset. The action row gets the inset as bottom padding, so its
+buttons stay where they were. The real inset is used when there is one, and
+a transparent navigation bar colour blends from the sheet colour. The close
+path is unchanged.
+
+The unit tests cover the sheet background reaching the bottom of the screen
+while pulling, with and without the glass window, and the navigation area
+staying in the sheet colour under a transparent navigation bar.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  |  68 +++++++--
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 138 ++++++++++++++++++
+ 2 files changed, 194 insertions(+), 12 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 69fc094ca5..345c75faeb 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -2102,7 +2102,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         // This activity draws edge to edge and a parent may already have taken the insets, so the
+         // system's own bar sizes are the floor.
+         mTopInset = Math.max(bars.top, systemDimension("status_bar_height"));
+-        mBottomInset = Math.max(bars.bottom, systemDimension("navigation_bar_height"));
++        mBottomInset =
++                bars.bottom > 0 ? bars.bottom : systemDimension("navigation_bar_height");
+         applyChromeInsets();
+     }
+ 
+@@ -2133,12 +2134,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 }
+             }
+             if (mSheetActions != null) {
+-                if (fromTop) {
+-                    mSheetActions.setPadding(dp(16), dp(10), dp(8), dp(8));
+-                } else {
+-                    // 16dp under the buttons, plus the seam, keeps a 48dp target off the toolbar.
+-                    mSheetActions.setPadding(dp(16), dp(8), dp(8), dp(16));
+-                }
++                applySheetActionsPadding();
+                 applyActionsSurface();
+             }
+             if (mList != null) {
+@@ -2467,10 +2463,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                                     && address > buttons;
+                     if (coverBar) {
+                         // The button row slides off. The window follows it down so the
+-                        // sheet fills that strip. The 12dp seam stays above the row.
+-                        // An invisible row reports no inset; the latched one still does.
++                        // sheet fills that strip. Once the row is gone while opening, extend
++                        // the sheet window to the physical bottom edge; mSheetActions adds
++                        // the nav inset as bottom padding so its buttons stay above the nav bar.
+                         int slide = buttonBarSlidePx();
+-                        bottom = Math.max(mBottomInset, buttons - slide);
++                        bottom =
++                                mOpen && buttonBarGone() >= 0.999f
++                                        ? 0
++                                        : Math.max(mBottomInset, buttons - slide);
+                         mSheetBottomLift = Math.round((address - buttons) * (1f - fade));
+                     } else {
+                         bottom = resting;
+@@ -2481,6 +2481,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         }
+         mOverlayTop = top;
+         mOverlayBottom = bottom;
++        applySheetActionsPadding();
+         // In glass, the sheet's window itself ends at the toolbars, so the scrim stops
+         // there too, and the toolbars stay sharp, untinted and tappable.
+         if (mGlass && isSheetChrome()) {
+@@ -2505,6 +2506,32 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         keepScrimOffBottomChrome(scrim, params);
+     }
+ 
++    /**
++     * Extra bottom padding on {@code mSheetActions} when a bottom-bar sheet window extends
++     * under the system navigation inset ({@code mOverlayBottom < mBottomInset}). Keeps the
++     * action row's buttons above the nav bar while the sheet background reaches the screen bottom.
++     */
++    private int sheetBottomNavPadding() {
++        if (!isSheetChrome() || sheetFromTop()) return 0;
++        if (mBottomInset <= 0 || mOverlayBottom >= mBottomInset) return 0;
++        return mBottomInset - Math.max(0, mOverlayBottom);
++    }
++
++    private void applySheetActionsPadding() {
++        LinearLayout actions = mSheetActions;
++        if (actions == null || !isSheetChrome()) return;
++        int left = dp(16);
++        int top = sheetFromTop() ? dp(10) : dp(8);
++        int right = dp(8);
++        int bottom = sheetFromTop() ? dp(8) : dp(16) + sheetBottomNavPadding();
++        if (actions.getPaddingLeft() != left
++                || actions.getPaddingTop() != top
++                || actions.getPaddingRight() != right
++                || actions.getPaddingBottom() != bottom) {
++            actions.setPadding(left, top, right, bottom);
++        }
++    }
++
+     /**
+      * How much of the activity's content the top and bottom toolbars occupy, so the sheet can sit
+      * in the gap. When the address bar is on top, this also leaves that bar clear (the five-button
+@@ -2939,7 +2966,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         // whole way down: the blend used to finish in the same frame the window
+         // went away, and the nav strip jumped.
+         if (!mOpen) t = 0f;
+-        int color = blendColor(mSavedNavBarColor, sheetSurfaceColor(), t);
++        // Edge-to-edge leaves the resting nav-bar colour transparent (alpha 0, RGB black).
++        // Blending from transparent black paints a dark band over the nav inset while dragging;
++        // fall back to the opaque sheet surface when the saved colour is not opaque.
++        int base =
++                Color.alpha(mSavedNavBarColor) == 255
++                        ? mSavedNavBarColor
++                        : sheetSurfaceColor();
++        int color = blendColor(base, sheetSurfaceColor(), t);
+         paintNavigationBar(activity, color, true);
+         Dialog dialog = mGlassWindow;
+         Window glass = dialog != null ? dialog.getWindow() : null;
+@@ -2953,7 +2987,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     /** Before the first sheet frame, the dialog must not show its theme's black navigation bar. */
+     private void pinGlassNavigationBar(Window window) {
+         if (!isSheetChrome() || sheetFromTop()) return;
+-        int base = mNavBarHeld ? mSavedNavBarColor : mActivity.getWindow().getNavigationBarColor();
++        int rawBase =
++                mNavBarHeld ? mSavedNavBarColor : mActivity.getWindow().getNavigationBarColor();
++        int base = Color.alpha(rawBase) == 255 ? rawBase : sheetSurfaceColor();
+         int color = base;
+         if (mProgress > 0.001f) {
+             float t = Math.min(1f, mProgress / BareTabSheetSnap.HALF_RATIO);
+@@ -3373,11 +3409,16 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         int gravity = Gravity.TOP | Gravity.FILL_HORIZONTAL;
+         boolean animOk = sheetFromTop() || attributes.windowAnimations == 0;
+         if (!sheetFromTop()) attributes.windowAnimations = 0;
++        boolean insetsOk =
++                sheetFromTop()
++                        || Build.VERSION.SDK_INT < Build.VERSION_CODES.R
++                        || attributes.getFitInsetsTypes() == 0;
+         View decor = w.getDecorView();
+         int decorH = decor != null ? decor.getHeight() : 0;
+         // The attribute fields can match while the dialog is still the short
+         // height it had when it was shown. Keep applying until the decor matches.
+         if (animOk
++                && insetsOk
+                 && attributes.y == y
+                 && attributes.height == height
+                 && attributes.gravity == gravity
+@@ -3388,6 +3429,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         attributes.y = y;
+         attributes.width = ViewGroup.LayoutParams.MATCH_PARENT;
+         attributes.height = height;
++        if (!sheetFromTop() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++            attributes.setFitInsetsTypes(0);
++        }
+         // setAttributes alone was left at the short height on the glass dialog,
+         // so the five-button row stayed outside the window.
+         w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, height);
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 9718c7036b..2b8ed45296 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -6434,6 +6434,144 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    @Test
++    public void testPullExtendsSheetBackgroundToScreenBottomInNonGlassMode() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            int nav = px(24);
++            View root = layOutStackedBottomBar(37, 0.25f);
++            // beginToolbarPull() inside layOutStackedBottomBar reads rootWindowInsets
++            // (fallback navigation_bar_height = 48dp); pin mBottomInset to nav after show().
++            mDrawer.setBottomInsetForTesting(nav);
++            View actions = findTag("sheet_actions");
++            View fill = mDrawer.seamFillForTesting();
++            assertNotNull(actions);
++            assertNotNull(fill);
++
++            for (float p : new float[] {0.25f, 0.50f, 1.0f}) {
++                mDrawer.applyProgressForTesting(p);
++                content().measure(
++                        View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                        View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++                content().layout(0, 0, px(400), px(800));
++                FrameLayout.LayoutParams rootParams =
++                        (FrameLayout.LayoutParams) root.getLayoutParams();
++                assertEquals("p=" + p, 0, rootParams.bottomMargin);
++                assertEquals("p=" + p, px(800), root.getBottom());
++                assertEquals("p=" + p, View.VISIBLE, fill.getVisibility());
++                assertEquals(
++                        "p=" + p,
++                        mDrawer.sheetSurfaceColorForTesting(),
++                        drawableColor(fill.getBackground()));
++                assertEquals("p=" + p, px(800), root.getTop() + fill.getBottom());
++                assertEquals("p=" + p, px(16) + nav, actions.getPaddingBottom());
++                for (String tag :
++                        new String[] {
++                            "sheet_list", "sheet_grid", "sheet_new", "sheet_close_all", "sheet_search"
++                        }) {
++                    View button = findTag(tag);
++                    assertNotNull(button);
++                    int clearance = root.getHeight() - bottomInAncestor(button, root);
++                    assertTrue(
++                            "p=" + p + " " + tag + " clearance=" + clearance,
++                            clearance >= nav + px(12));
++                }
++            }
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    @Test
++    public void testPullExtendsSheetGlassWindowToScreenBottom() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        BareVerticalTabsDrawer.setGlassForTesting(true);
++        try {
++            int nav = px(24);
++            View buttons = attachBottomBar(px(37));
++            FrameLayout.LayoutParams buttonParams =
++                    (FrameLayout.LayoutParams) buttons.getLayoutParams();
++            buttonParams.bottomMargin = nav;
++            buttons.setLayoutParams(buttonParams);
++            TextView bar = new TextView(mActivity);
++            bar.setId(org.chromium.chrome.R.id.location_bar);
++            bar.setText("https://example.com/");
++            FrameLayout.LayoutParams barParams =
++                    new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM);
++            barParams.bottomMargin = nav + px(37);
++            content().addView(bar, barParams);
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++
++            mDrawer.beginToolbarPull();
++            ShadowLooper.idleMainLooper();
++            mDrawer.setBottomInsetForTesting(nav);
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++            View actions = sheetActions(true);
++            View root = (View) actions.getParent().getParent();
++            root.measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            root.layout(0, 0, px(400), px(800));
++
++            int expectedBottom = viewTopOnScreen(content()) + content().getHeight();
++            for (float p : new float[] {0.25f, 0.50f, 1.0f}) {
++                mDrawer.applyProgressForTesting(p);
++                Dialog glass = mDrawer.glassWindowForTesting();
++                assertNotNull(glass);
++                WindowManager.LayoutParams attrs = glass.getWindow().getAttributes();
++                assertEquals("p=" + p, expectedBottom, attrs.y + attrs.height);
++                assertEquals("p=" + p, px(16) + nav, actions.getPaddingBottom());
++                View fill = mDrawer.seamFillForTesting();
++                assertNotNull(fill);
++                assertEquals("p=" + p, View.VISIBLE, fill.getVisibility());
++                assertEquals(
++                        "p=" + p,
++                        mDrawer.sheetSurfaceColorForTesting(),
++                        drawableColor(fill.getBackground()));
++            }
++        } finally {
++            BareVerticalTabsDrawer.setGlassForTesting(false);
++            if (mDrawer.isOpen()) {
++                mDrawer.endToolbarPull(0f);
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++            removeStackedBottomChrome();
++        }
++    }
++
++    @Test
++    public void testTransparentEdgeToEdgeNavBarStaysOpaqueSheetColorWhileDragging() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        View page = attachPage();
++        mActivity.getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
++        try {
++            View root = layOutStackedBottomBar(37, 0.05f);
++            int expected = mDrawer.sheetSurfaceColorForTesting();
++            for (float p : new float[] {0.05f, 0.10f, 0.25f}) {
++                mDrawer.applyProgressForTesting(p);
++                layoutOverlay(root, px(400), px(800));
++                assertEquals("p=" + p, expected, mActivity.getWindow().getNavigationBarColor());
++                assertEquals(
++                        "p=" + p,
++                        expected,
++                        drawableColor(((View) page.getParent()).getBackground()));
++            }
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
+     private void settleSheetSpring() {
+         for (int i = 0; i < 300; i++) {
+             if (!mDrawer.sheetSpringRunningForTesting()) return;
+-- 
+2.34.1
+
