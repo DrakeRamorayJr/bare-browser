@@ -1,19 +1,19 @@
-From 067c37360a09c404c58831e3b93e6ce140024780 Mon Sep 17 00:00:00 2001
+From f7764fd42a4d08ecc01133e19a480a157f0f70c1 Mon Sep 17 00:00:00 2001
 From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
-Date: Sat, 28 Nov 2026 16:33:40 +0000
+Date: Sat, 28 Nov 2026 17:07:45 +0000
 Subject: [PATCH] Bare: keep the page card off the bottom bar through the sheet
  close
 
-The close hand-off keeps the page card up and eases it back over the fade, with the compositor toolbar texture held off until the last frame. The bar cover and the button row are partly clear while they fade, so under the bottom chrome the eased page card showed through: its own content lines and a copy of the pill, in a different luminance than the real bar. The band and the plus region stepped in one frame when the real chrome came back.
+The close hand-off keeps the page card up and eases it back over the fade, with the compositor toolbar texture held off until the last frame. The bar cover is clear by 60% of that fade and the button row is still fading in, so under the bottom chrome the card showed through: its own content lines and a copy of the pill, in a different luminance than the real bar. The band and the plus region stepped in one frame when the real chrome came back.
 
-An opaque patch now sits directly above the page, under the bar views, from the parked frame through the whole fade. It is clipped to the top of the real bottom chrome and holds the bar cover colour, so the band is the same on every frame and continuous across the hand-off. The page translation, scale, scrim, top-strip shade and button-row fade are unchanged. The scrim and backdrop also stop at that chrome top, and the top-strip shade cannot run down into it.
+From the parked frame through the whole fade, the card is now clipped, in its own coordinates, at the top of the bottom chrome, and an opaque patch in the bar cover colour sits directly above the page and under the bar views from that line down. The line is the highest of the bar views and the drawn bar cover, so the scrim, the backdrop clip and the top-strip shade stop at the same place. The page translation, scale, scrim, top-strip shade and button-row fade are unchanged.
 ---
- .../browser/bare/BareVerticalTabsDrawer.java  | 193 +++++++++++-
- .../bare/BareVerticalTabsDrawerUnitTest.java  | 280 ++++++++++++++++++
- 2 files changed, 467 insertions(+), 6 deletions(-)
+ .../browser/bare/BareVerticalTabsDrawer.java  | 232 +++++++++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 294 ++++++++++++++++++
+ 2 files changed, 520 insertions(+), 6 deletions(-)
 
 diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-index 8ee8ddf..d7db726 100755
+index 8ee8ddf..975e15d 100755
 --- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 @@ -544,6 +544,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
@@ -113,7 +113,7 @@ index 8ee8ddf..d7db726 100755
          if (!cover) {
              if (mBackdropClipW != 0) {
                  mBackdropClipW = 0;
-@@ -3851,14 +3873,165 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3851,14 +3873,204 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              if (width <= 0) width = parent.getWidth();
              if (height <= 0) height = parent.getHeight();
          }
@@ -203,6 +203,16 @@ index 8ee8ddf..d7db726 100755
 +            if (at[1] < lower || at[1] >= hostBottom) continue;
 +            if (at[1] < top) top = at[1];
 +        }
++        // The close bar cover is what hides the card there, and its top is the one rect
++        // known to be drawn. Whatever the views above report, never start below it.
++        View cover = mBottomBarCover;
++        if (cover != null
++                && cover.getVisibility() == View.VISIBLE
++                && cover.getHeight() > 0
++                && cover.isAttachedToWindow()) {
++            cover.getLocationOnScreen(at);
++            if (at[1] >= lower && at[1] < hostBottom && at[1] < top) top = at[1];
++        }
 +        if (top >= hostBottom) return -1;
 +        return top;
 +    }
@@ -244,15 +254,19 @@ index 8ee8ddf..d7db726 100755
 +            mBottomChromeFillB = -1;
 +        }
 +        View fill = mBottomChromeFill;
-+        int top = bottomChromeTopOnScreen(parent);
 +        int width = fill.getWidth() > 0 ? fill.getWidth() : parent.getWidth();
 +        int height = fill.getHeight() > 0 ? fill.getHeight() : parent.getHeight();
++        int[] parentAt = new int[2];
++        parent.getLocationOnScreen(parentAt);
++        int top = bottomChromeTopOnScreen(parent);
++        if (top < 0) {
++            int band = Math.max(Math.max(mSheetBottomLift, mBarHeightPx), 0);
++            if (band > 0) top = parentAt[1] + height - band;
++        }
 +        if (top < 0 || width <= 0 || height <= 0) {
 +            hideBottomChromeFill();
 +            return;
 +        }
-+        int[] parentAt = new int[2];
-+        parent.getLocationOnScreen(parentAt);
 +        int localTop = Math.max(0, Math.min(height, top - parentAt[1]));
 +        if (mBottomChromeFillTop != localTop
 +                || mBottomChromeFillW != width
@@ -270,9 +284,34 @@ index 8ee8ddf..d7db726 100755
 +        }
 +        if (fill.getAlpha() != 1f) fill.setAlpha(1f);
 +        if (fill.getVisibility() != View.VISIBLE) fill.setVisibility(View.VISIBLE);
++        clipPageAboveBottomChrome(page, parentAt[1] + page.getTop(), top);
++    }
++
++    /**
++     * Clips the card itself at the top of the bottom chrome, in the card's own coordinates, so
++     * nothing it holds below that line (page text, a copy of the pill) is drawn there even if
++     * the patch above it is not. The line is fixed on screen, so the local bound follows the
++     * card's translation and scale. Clip bounds do not request a layout.
++     */
++    private void clipPageAboveBottomChrome(View page, int layoutTopOnScreen, int chromeTop) {
++        int width = page.getWidth();
++        int height = page.getHeight();
++        float scale = page.getScaleY();
++        if (width <= 0 || height <= 0 || scale <= 0.01f) return;
++        float pivot = page.getPivotY();
++        float local =
++                pivot + (chromeTop - layoutTopOnScreen - page.getTranslationY() - pivot) / scale;
++        int bottom = Math.max(0, Math.min(height, (int) Math.floor(local)));
++        Rect held = page.getClipBounds();
++        if (held != null && held.bottom == bottom && held.right == width && held.top == 0) return;
++        page.setClipBounds(new Rect(0, 0, width, bottom));
 +    }
 +
 +    private void hideBottomChromeFill() {
++        View page = mActivity.findViewById(R.id.compositor_view_holder);
++        if (page != null && page.getClipBounds() != null && mBottomChromeFill != null) {
++            page.setClipBounds(null);
++        }
 +        View fill = mBottomChromeFill;
 +        if (fill == null || fill.getVisibility() == View.INVISIBLE) return;
 +        fill.setVisibility(View.INVISIBLE);
@@ -281,7 +320,7 @@ index 8ee8ddf..d7db726 100755
      private void hidePageBackdrop() {
          if (mPageBackdrop == null) return;
          mPageBackdrop.setTranslationY(0f);
-@@ -3954,6 +4127,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3954,6 +4166,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          int[] loc = new int[2];
          root.getLocationOnScreen(loc);
          int height = Math.max(0, loc[1]);
@@ -297,10 +336,10 @@ index 8ee8ddf..d7db726 100755
          if (lp.height != height) {
              lp.height = height;
 diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-index 87774c4..e5d2d64 100755
+index 87774c4..b97db87 100755
 --- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 +++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-@@ -5667,6 +5667,286 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -5667,6 +5667,300 @@ public class BareVerticalTabsDrawerUnitTest {
          }
      }
  
@@ -450,11 +489,13 @@ index 87774c4..e5d2d64 100755
 +    }
 +
 +    /**
-+     * Whatever part of the page card reaches below the top of the bottom chrome is behind the
-+     * patch, on every hand-off frame, while the page itself keeps its own ease.
++     * The page card itself stops at the top of the bottom chrome on the parked frame, the reveal
++     * and every fade frame. Its clip is in its own coordinates, so as the card scales and
++     * translates the clipped bottom edge still lands at or above the bar on screen and never
++     * more than a pixel above the patch. The clip is gone with the patch when the close ends.
 +     */
 +    @Test
-+    public void testCloseHandoffPageCardBelowTheBottomChromeTopIsCovered() {
++    public void testCloseHandoffPageCardIsClippedAtTheBottomChromeTop() {
 +        setAddressBarOnTop(false);
 +        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
 +        View page = attachPage();
@@ -466,32 +507,39 @@ index 87774c4..e5d2d64 100755
 +            layoutOverlay(root, px(400), px(800));
 +            ViewGroup parent = (ViewGroup) page.getParent();
 +            View bar = mActivity.findViewById(org.chromium.chrome.R.id.location_bar);
++            assertNull("no clip while the sheet is open", page.getClipBounds());
 +
 +            startTheClose();
 +            mDrawer.endAnimationForTesting();
-+            float parkedScale = page.getScaleY();
 +            boolean reachedTheBand = false;
-+            for (float fade : new float[] {-1f, 0f, 0.1f, 0.3f, 0.6f, 0.9f}) {
++            for (float fade : new float[] {-1f, 0f, 0.1f, 0.3f, 0.6f, 0.9f, 0.99f}) {
 +                if (fade == 0f) {
 +                    mDrawer.revealCloseHandoffForTesting();
 +                } else if (fade > 0f) {
 +                    mDrawer.setCloseHandoffFadeForTesting(fade);
 +                }
 +                int barTop = viewTopOnScreen(bar);
-+                int cardBottom = pageCardBottomOnScreen(page);
 +                View fill = findTag(parent, "page_card_bottom_fill");
 +                assertNotNull("fade=" + fade, fill);
-+                if (cardBottom > barTop) {
-+                    reachedTheBand = true;
-+                    assertTrue(
-+                            "fade=" + fade + " cardBottom=" + cardBottom + " barTop=" + barTop,
-+                            fillTopOnScreen(fill) <= barTop);
-+                    assertEquals(1f, fill.getAlpha(), 0.001f);
-+                    assertEquals(View.VISIBLE, fill.getVisibility());
-+                }
-+                assertTrue(page.getScaleY() >= parkedScale - 0.0001f);
++                android.graphics.Rect clip = page.getClipBounds();
++                assertNotNull("fade=" + fade, clip);
++                assertEquals(page.getWidth(), clip.right);
++                assertEquals(0, clip.top);
++                int clippedBottom =
++                        Math.round(viewTopOnScreen(page) + clip.bottom * page.getScaleY());
++                assertTrue(
++                        "fade=" + fade + " clippedBottom=" + clippedBottom + " barTop=" + barTop,
++                        clippedBottom <= barTop);
++                assertTrue(
++                        "fade=" + fade + " clippedBottom=" + clippedBottom,
++                        clippedBottom >= fillTopOnScreen(fill) - 2);
++                if (pageCardBottomOnScreen(page) > barTop) reachedTheBand = true;
 +            }
 +            assertTrue("the card never reached the band", reachedTheBand);
++
++            mDrawer.flushCloseHandoffForTesting();
++            assertNull(page.getClipBounds());
++            assertEquals(1f, page.getScaleY(), 0.001f);
 +        } finally {
 +            removeStackedBottomChrome();
 +        }
@@ -517,6 +565,11 @@ index 87774c4..e5d2d64 100755
 +        int top = Math.min(viewTopOnScreen(bar), viewTopOnScreen(buttons));
 +        assertTrue(
 +                "fillTop=" + fillTopOnScreen(fill) + " top=" + top, fillTopOnScreen(fill) <= top);
++        if (cover.getVisibility() == View.VISIBLE && cover.getHeight() > 0) {
++            assertTrue(
++                    "fillTop=" + fillTopOnScreen(fill) + " coverTop=" + viewTopOnScreen(cover),
++                    fillTopOnScreen(fill) <= viewTopOnScreen(cover));
++        }
 +        assertEquals(parent.getHeight(), fill.getClipBounds().bottom);
 +        assertEquals(parent.getWidth(), fill.getClipBounds().right);
 +        assertTrue(fillTopOnScreen(fill) > viewTopOnScreen(parent));
