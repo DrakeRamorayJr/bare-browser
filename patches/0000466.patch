@@ -1,0 +1,368 @@
+From 1a82f20087c1466ca9fa1a2a366ae67f7524d725 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:55:05 +0000
+Subject: [PATCH] Bare: keep the bottom bar steady when the tab sheet is pulled
+ up from it
+
+Pulling the bottom tab sheet up from the bottom bar flickered on the first
+frames of the drag. The real url pill row dropped out of place and a second
+pill row showed for a frame or two. The button row jumped down. Then an opaque
+cover cut a hard edge through the sheet's tab card and its action row for the
+whole drag.
+
+The travel handed to the bottom controls crossed their hide threshold on the
+first pull frame. That dropped the bottom app bar layer and moved the real
+url bar 160px and the button row 80px down in one frame. The cover then
+followed the moved bar. The compositor toolbar layer was suppressed only on
+that same frame, so its stale pill still showed under the morph copy. The
+cover sits above the sheet panel in z, so it covered the rising sheet.
+
+While the sheet opens, the compositor travel now stays at zero until the
+button row has faded out, and the toolbar layer is suppressed on touch down.
+The sheet panel is raised just above the cover while opening, without a
+shadow, so the cover only fills the old bar area below the sheet. A panel
+pinned to the travelling pill no longer stretches over the page while the
+glass window lags behind the bar. The close path is unchanged.
+
+The unit tests cover the travel staying at zero until the row fades, the
+toolbar layer suppressed on touch down, the panel and action row above the
+cover while pulling, and the lagging glass frame.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  |  51 ++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 202 ++++++++++++++++++
+ 2 files changed, 249 insertions(+), 4 deletions(-)
+ mode change 100755 => 100644 chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+ mode change 100755 => 100644 chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+old mode 100755
+new mode 100644
+index 6216acb195..69fc094ca5
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -633,6 +633,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                             new float[] {radius, radius, radius, radius, 0f, 0f, 0f, 0f},
+                             Path.Direction.CW);
+                     outline.setConvexPath(mBottomBarSheetOutlinePath);
++                    // No elevation shadow on the bottom-bar sheet, including while raised above
++                    // mBottomBarCover during an open drag.
++                    outline.setAlpha(0f);
+                 }
+             };
+     private boolean mRefreshPosted;
+@@ -2641,6 +2644,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (panel == null) return;
+         // No shadow under a bottom-bar sheet: it would redraw the seam as a second surface.
+         panel.setElevation(isSheetChrome() && !sheetFromTop() ? 0f : (float) dp(16));
++        updateSheetPanelZ();
+         if (!isSheetChrome()) {
+             panel.setBackgroundColor(
+                     mGlass ? color(0xA61B1B1E, 0xB8F4F4F7) : color(0xFF1B1B1E, 0xFFF4F4F7));
+@@ -2667,6 +2671,27 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         applyBottomSheetFamilyColors();
+     }
+ 
++    /**
++     * Raises the bottom-bar sheet panel above {@code mBottomBarCover} (20dp) while opening so
++     * the opaque bar cover never cuts the tab cards or action row. {@link #morphPillZ()} keeps
++     * the travelling pill above the panel, and shadows stay off via transparent shadow colours
++     * and zero outline alpha. Closing resets translationZ to 0 so the close hand-off is unchanged.
++     */
++    private void updateSheetPanelZ() {
++        Panel panel = mPanel;
++        if (panel == null) return;
++        float z = bottomBarMorph() && mOpen ? dp(21) : 0f;
++        if (panel.getTranslationZ() != z) panel.setTranslationZ(z);
++        if (z > 0f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++            if (panel.getOutlineAmbientShadowColor() != Color.TRANSPARENT) {
++                panel.setOutlineAmbientShadowColor(Color.TRANSPARENT);
++            }
++            if (panel.getOutlineSpotShadowColor() != Color.TRANSPARENT) {
++                panel.setOutlineSpotShadowColor(Color.TRANSPARENT);
++            }
++        }
++    }
++
+     /**
+      * Fill shared by the sheet, the seam and, while a bottom-bar sheet is up, the navigation bar.
+      * A bottom-bar sheet reads the colour the bottom chrome is already painting. A top-bar sheet
+@@ -3545,6 +3570,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         applySeamFill();
+         refreshBottomSheetSurface();
+         applySheetNavigationBar();
++        updateSheetPanelZ();
+         layoutOriginPill();
+         View scrim = mScrim;
+         Panel panel = mPanel;
+@@ -4627,7 +4653,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         LinearLayout pill = mOriginPill;
+         FrameLayout root = mRoot;
+         if (pill == null || root == null || root.getHeight() <= 0) return;
+-        if (pill.getParent() != root) return;
++        if (pill.getParent() != root || pill.getVisibility() != View.VISIBLE || !mMorphActive) {
++            return;
++        }
+         int pillTop = Math.max(0, Math.round(pill.getTranslationY()));
+         int bottom = sheetBottomSeam();
+         int height = root.getHeight() - bottom - pillTop;
+@@ -6806,7 +6834,15 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             mCloseBarStartProgress = 0f;
+             mCloseBarStartGone = 0f;
+             if (mPanel != null && mPanel.getAlpha() != 1f) mPanel.setAlpha(1f);
+-            suppressToolbarSceneLayer(false);
++            if (mToolbarPulling && mOpen) {
++                // Pre-suppress the compositor toolbar layer while the real Android location_bar
++                // is still opaque on frame 0 so TopToolbarOverlay is gone before frame 1.
++                suppressToolbarSceneLayer(true);
++                dropToolbarSceneBitmap();
++                if (root.getVisibility() == View.VISIBLE) tickGhostCover(root);
++            } else {
++                suppressToolbarSceneLayer(false);
++            }
+             View settledBar = mActivity.findViewById(R.id.location_bar);
+             if (settledBar != null) captureRestBar(settledBar);
+             return;
+@@ -6827,8 +6863,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             if (pill.getVisibility() != View.GONE) pill.setVisibility(View.GONE);
+             hideBottomBarCover();
+             fadeToolbarChrome(0f);
++            restoreBottomButtonBar();
+             setAddressSurfaceHidden(false);
+-            suppressToolbarSceneLayer(false);
++            if (!mToolbarPulling) suppressToolbarSceneLayer(false);
+             return;
+         }
+         mMorphActive = true;
+@@ -7266,7 +7303,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         // On close, page_card_bottom_fill occludes CompositorView over the bottom band from
+         // frame 1, so releasing BottomControlsMediator immediately restores tb/br to their
+         // resting y while br is still at alpha 0 (no 80 px/160 px snap mid-morph or at J2).
+-        float compositorTravel = closeUsesBottomChromeFill() ? 0f : gone;
++        // On open, hold compositor travel at 0 while the five-button row is still fading out so
++        // BottomControlsStacker does not drop location_bar (+160 px) and bottom_bar_container
++        // (+80 px) in one frame at touch-down. Hand off to 1 once the row is hidden.
++        float compositorTravel =
++                closeUsesBottomChromeFill() || (mOpen && bottomBarMorph() && gone < 0.999f)
++                        ? 0f
++                        : gone;
+         mLastCompositorBottomBarTravel = compositorTravel;
+         if (!(mActivity instanceof ChromeActivity chromeActivity)) return;
+         if (chromeActivity.getToolbarManager() == null) return;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+old mode 100755
+new mode 100644
+index 6afca93374..9718c7036b
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -6232,6 +6232,208 @@ public class BareVerticalTabsDrawerUnitTest {
+         return at[1];
+     }
+ 
++    @Test
++    public void testToolbarPullHoldsCompositorBottomBarTravelUntilButtonRowFadesOut() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            View root = layOutStackedBottomBar(37, 0.02f);
++            View buttons = mActivity.findViewById(BareVerticalTabsDrawer.bottomBarIdForTesting());
++            assertNotNull(buttons);
++            assertTrue(
++                    "first drag frame travel=" + mDrawer.bottomBarTravelForTesting(),
++                    mDrawer.bottomBarTravelForTesting() > 0.001f
++                            && mDrawer.bottomBarTravelForTesting() < 0.5f);
++            assertEquals(0f, mDrawer.compositorBottomBarTravelForTesting(), 0.001f);
++            assertTrue("alpha=" + buttons.getAlpha(), buttons.getAlpha() > 0.5f && buttons.getAlpha() < 1f);
++
++            for (float p : new float[] {0.05f, 0.10f}) {
++                mDrawer.applyProgressForTesting(p);
++                layoutOverlay(root, px(400), px(800));
++                assertTrue(
++                        "p=" + p + " travel=" + mDrawer.bottomBarTravelForTesting(),
++                        mDrawer.bottomBarTravelForTesting() > 0.001f
++                                && mDrawer.bottomBarTravelForTesting() < 0.999f);
++                assertEquals("p=" + p, 0f, mDrawer.compositorBottomBarTravelForTesting(), 0.001f);
++                assertTrue("p=" + p + " alpha=" + buttons.getAlpha(), buttons.getAlpha() > 0f && buttons.getAlpha() < 1f);
++            }
++
++            mDrawer.applyProgressForTesting(0.20f);
++            layoutOverlay(root, px(400), px(800));
++            assertEquals(1f, mDrawer.bottomBarTravelForTesting(), 0.001f);
++            assertEquals(1f, mDrawer.compositorBottomBarTravelForTesting(), 0.001f);
++            assertEquals(View.INVISIBLE, buttons.getVisibility());
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    @Test
++    public void testToolbarPullPreSuppressesToolbarSceneLayerOnTouchDown() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            View buttons = attachBottomBar(px(56));
++            TextView bar = new TextView(mActivity);
++            bar.setId(org.chromium.chrome.R.id.location_bar);
++            bar.setText("https://example.com/");
++            FrameLayout.LayoutParams barParams =
++                    new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM);
++            barParams.bottomMargin = px(56);
++            content().addView(bar, barParams);
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++
++            mDrawer.beginToolbarPull();
++            assertTrue(mDrawer.toolbarSceneSuppressedForTesting());
++            assertEquals(View.VISIBLE, bar.getVisibility());
++            assertEquals(1f, bar.getAlpha(), 0.001f);
++            assertEquals(View.VISIBLE, buttons.getVisibility());
++            assertEquals(0f, mDrawer.compositorBottomBarTravelForTesting(), 0.001f);
++
++            mDrawer.endToolbarPull(0f);
++            assertFalse(mDrawer.toolbarSceneSuppressedForTesting());
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    @Test
++    public void testOpeningPullKeepsSheetPanelAndActionRowAboveBottomBarCover() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            View root = layOutStackedBottomBar(37, 0.05f);
++            View actions = findTag("sheet_actions");
++            View panel = (View) actions.getParent();
++            View cover = findTag("sheet_bottom_bar_cover");
++            View pill = originPill();
++            assertNotNull(cover);
++            assertNotNull(pill);
++
++            for (float p : new float[] {0.05f, 0.20f, 0.35f, 0.45f}) {
++                mDrawer.applyProgressForTesting(p);
++                layoutOverlay(root, px(400), px(800));
++                assertEquals("p=" + p, View.VISIBLE, cover.getVisibility());
++                assertTrue(
++                        "p=" + p + " panelZ=" + panel.getZ() + " coverZ=" + cover.getZ(),
++                        panel.getZ() > cover.getZ());
++                assertTrue(
++                        "p=" + p + " pillZ=" + pill.getZ() + " panelZ=" + panel.getZ(),
++                        pill.getZ() > panel.getZ());
++            }
++
++            Outline outline = new Outline();
++            panel.getOutlineProvider().getOutline(panel, outline);
++            assertEquals(0f, outline.getAlpha(), 0.001f);
++
++            startTheClose();
++            mDrawer.applyProgressForTesting(mDrawer.progressForTesting());
++            assertEquals(0f, panel.getTranslationZ(), 0.001f);
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    @Test
++    public void testGlassLagFrameDoesNotStretchPanelFullScreenWhenOriginPillLeftOnRoot() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        BareVerticalTabsDrawer.setGlassForTesting(true);
++        try {
++            View buttons = attachBottomBar(px(56));
++            TextView bar = new TextView(mActivity);
++            bar.setId(org.chromium.chrome.R.id.location_bar);
++            bar.setText("https://example.com/");
++            FrameLayout.LayoutParams barParams =
++                    new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM);
++            barParams.bottomMargin = px(56);
++            content().addView(bar, barParams);
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++
++            // Open once with the glass root covering the bar so mOriginPill reparents onto mRoot,
++            // then close so mOriginPill remains on mRoot at GONE and translationY == 0.
++            mDrawer.beginToolbarPull();
++            ShadowLooper.idleMainLooper();
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++            View actions = sheetActions(true);
++            View panel = (View) actions.getParent();
++            View root = (View) panel.getParent();
++            int tallH =
++                    Math.max(
++                            px(800),
++                            viewTopOnScreen(bar) + bar.getHeight() - viewTopOnScreen(root) + px(20));
++            root.measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(tallH, View.MeasureSpec.EXACTLY));
++            root.layout(0, 0, px(400), tallH);
++            mDrawer.updateToolbarPull(px(100));
++            View pill = findTag(root, "sheet_origin_pill");
++            assertNotNull(pill);
++            assertTrue(pill.getParent() == root);
++
++            mDrawer.endToolbarPull(0f);
++            mDrawer.close();
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++
++            // Second pull: idle once so Robolectric attaches the reshown glass Dialog root,
++            // then lay out the bar at 800dp and keep the glass root short (500dp) so
++            // morphWindowLagsBar() is true on the first drag update.
++            mDrawer.beginToolbarPull();
++            ShadowLooper.idleMainLooper();
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++            root.measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(500), View.MeasureSpec.EXACTLY));
++            root.layout(0, 0, px(400), px(500));
++            assertTrue(root.isAttachedToWindow());
++            assertTrue(bar.isAttachedToWindow());
++            assertEquals(px(500), root.getHeight());
++            assertTrue(
++                    "bar bottom="
++                            + (viewTopOnScreen(bar) + bar.getHeight())
++                            + " root bottom="
++                            + (viewTopOnScreen(root) + root.getHeight()),
++                    viewTopOnScreen(bar) + bar.getHeight()
++                            > viewTopOnScreen(root) + root.getHeight() + 1);
++
++            mDrawer.updateToolbarPull(px(40));
++            assertTrue(pill.getParent() == root);
++            assertEquals(View.GONE, pill.getVisibility());
++            assertEquals(1f, buttons.getAlpha(), 0.001f);
++            assertEquals(0f, buttons.getTranslationY(), 0.001f);
++            assertEquals(0f, mDrawer.compositorBottomBarTravelForTesting(), 0.001f);
++            int panelHeight = ((FrameLayout.LayoutParams) panel.getLayoutParams()).height;
++            assertTrue(
++                    "lag frame stretched panel: lpH="
++                            + panelHeight
++                            + " rootH="
++                            + root.getHeight(),
++                    panelHeight < root.getHeight() / 2);
++        } finally {
++            BareVerticalTabsDrawer.setGlassForTesting(false);
++            if (mDrawer.isOpen()) {
++                mDrawer.endToolbarPull(0f);
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++            removeStackedBottomChrome();
++        }
++    }
++
+     private void settleSheetSpring() {
+         for (int i = 0; i < 300; i++) {
+             if (!mDrawer.sheetSpringRunningForTesting()) return;
+-- 
+2.34.1
+
