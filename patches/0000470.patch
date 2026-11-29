@@ -1,0 +1,175 @@
+From 8f55ee407837032b847423e203e0632491af9d81 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:56:11 +0000
+Subject: [PATCH] Bare: keep the bottom tab sheet panel collapsed on the
+ glass-lag frame of a quick flick
+
+A fast swipe up from the button bar arrives with a large first pull sample while the glass window still ends above the address bar. The sheet panel was sized from that jumped progress inside the short window, so its action row drew over the page's button bar with a grey band between them. Hold the panel collapsed for that one frame, then open it once the window covers the bar.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  | 47 ++++++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 84 +++++++++++++++++++
+ 2 files changed, 130 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 80517dd7e0..27d93ffcb6 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -3709,7 +3709,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             if (panel != null) {
+                 panel.setTranslationX(0f);
+                 if (mSheetActions != null) mSheetActions.setTranslationY(0f);
+-                if (!pinPanelTopToTravellingPill(panel)) {
++                if (openingGlassLagHoldsSheet()) {
++                    // The window has been asked to cover the bar, but its decor is still
++                    // the short one. A flick's progress is already large. Drawing the
++                    // panel now puts the action row above the page's button bar.
++                    holdSheetPanelForGlassLag(panel);
++                } else if (!pinPanelTopToTravellingPill(panel)) {
+                     mPanelTopPinned = false;
+                     panel.setTranslationY(0f);
+                     layoutSheetPanel(panel);
+@@ -4838,6 +4843,46 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         return true;
+     }
+ 
++    /**
++     * True on the opening frames where the glass window does not yet include the address
++     * bar. The morph, the cover and the button-bar travel all wait for that. The sheet
++     * panel has to wait too, or a flick draws its action row over the still-visible bar.
++     */
++    private boolean openingGlassLagHoldsSheet() {
++        if (!mOpen || !mGlass || !bottomBarMorph()) return false;
++        if (mForceBarRect || mCloseReveal || mMorphClosing) return false;
++        if (mProgress <= 0.001f) return false;
++        return morphWindowLagsBar();
++    }
++
++    /** Keeps the action row out of the short window until {@link #morphWindowLagsBar} is false. */
++    private void holdSheetPanelForGlassLag(Panel panel) {
++        float saved = mProgress;
++        mProgress = 0f;
++        try {
++            layoutSheetPanel(panel);
++        } finally {
++            mProgress = saved;
++        }
++        mPanelTopPinned = false;
++        panel.setTranslationY(0f);
++        FrameLayout root = mRoot;
++        if (root == null || root.isInLayout() || panel.isInLayout()) return;
++        if (!(panel.getLayoutParams() instanceof FrameLayout.LayoutParams params)) return;
++        int height = Math.max(1, params.height);
++        int bottom = root.getHeight() - Math.max(0, params.bottomMargin);
++        int top = bottom - height;
++        if (top < 0) top = 0;
++        if (panel.getTop() == top && panel.getBottom() == bottom) return;
++        if (top >= panel.getBottom()) {
++            panel.setBottom(bottom);
++            panel.setTop(top);
++        } else {
++            panel.setTop(top);
++            panel.setBottom(bottom);
++        }
++    }
++
+     private void layoutSheetPanel(Panel panel) {
+         int height = Math.max(1, Math.round(mProgress * sheetRangeHeight()));
+         int gravity = (sheetFromTop() ? Gravity.TOP : Gravity.BOTTOM) | Gravity.CENTER_HORIZONTAL;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 40639ce06d..f4297da6b2 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -6457,6 +6457,90 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    @Test
++    public void testGlassLagFlickKeepsTheActionRowOffTheStillVisibleButtonBar() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        BareVerticalTabsDrawer.setGlassForTesting(true);
++        try {
++            View buttons = attachBottomBar(px(56));
++            TextView bar = new TextView(mActivity);
++            bar.setId(org.chromium.chrome.R.id.location_bar);
++            bar.setText("https://example.com/");
++            FrameLayout.LayoutParams barParams =
++                    new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM);
++            barParams.bottomMargin = px(56);
++            content().addView(bar, barParams);
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++
++            // Open once so the glass root is attached, then close. The next pull's
++            // window is still the short one on the first drag sample.
++            mDrawer.beginToolbarPull();
++            ShadowLooper.idleMainLooper();
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++            View actions = sheetActions(true);
++            View panel = (View) actions.getParent();
++            View root = (View) panel.getParent();
++            int tallH =
++                    Math.max(
++                            px(800),
++                            viewTopOnScreen(bar) + bar.getHeight() - viewTopOnScreen(root) + px(20));
++            root.measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(tallH, View.MeasureSpec.EXACTLY));
++            root.layout(0, 0, px(400), tallH);
++            mDrawer.updateToolbarPull(px(100));
++            mDrawer.endToolbarPull(0f);
++            mDrawer.close();
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++
++            mDrawer.beginToolbarPull();
++            ShadowLooper.idleMainLooper();
++            content().measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++            content().layout(0, 0, px(400), px(800));
++            root.measure(
++                    View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(px(500), View.MeasureSpec.EXACTLY));
++            root.layout(0, 0, px(400), px(500));
++            assertTrue(
++                    viewTopOnScreen(bar) + bar.getHeight()
++                            > viewTopOnScreen(root) + root.getHeight() + 1);
++
++            // A quick flick's first sample. The old path sized the panel from that
++            // progress inside the short window, so the action row sat above the
++            // page's button bar.
++            mDrawer.updateToolbarPull(px(480));
++            assertEquals(1f, buttons.getAlpha(), 0.001f);
++            assertEquals(0f, buttons.getTranslationY(), 0.001f);
++            assertEquals(0f, mDrawer.compositorBottomBarTravelForTesting(), 0.001f);
++            int panelHeight = ((FrameLayout.LayoutParams) panel.getLayoutParams()).height;
++            assertTrue(
++                    "flick lag drew the action row: lpH="
++                            + panelHeight
++                            + " rootH="
++                            + root.getHeight(),
++                    panelHeight < root.getHeight() / 2);
++        } finally {
++            BareVerticalTabsDrawer.setGlassForTesting(false);
++            if (mDrawer.isOpen()) {
++                mDrawer.endToolbarPull(0f);
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++            removeStackedBottomChrome();
++        }
++    }
++
+     @Test
+     public void testPullExtendsSheetBackgroundToScreenBottomInNonGlassMode() {
+         setAddressBarOnTop(false);
+-- 
+2.34.1
+
