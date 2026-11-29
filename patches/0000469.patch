@@ -1,0 +1,597 @@
+From 893c5fe3d1c7a187ff074a27e10d45aa65b2de65 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 01:19:43 +0000
+Subject: [PATCH] Bare: make the bottom tab sheet follow the finger from the
+ first frame
+
+When the sheet was pulled up from the bottom bar, the page stayed full size
+for a few hundred milliseconds with only the bar restyling, then the page
+shrank and the sheet appeared in one jump, with its search pill popping in
+late.
+
+The whole sheet view tree was built, attached and laid out for the first
+time on the first moving frame, which stalled the main thread for over 200
+ms. The sheet panel took its top from the travelling pill through layout
+params, so it trailed the pill by a frame and was only one pixel high on the
+first moving frame. The search pill text stayed fully transparent until the
+pull was 8 percent along, and only faded in slowly after that.
+
+The sheet views are now built once while idle, kept invisible, and laid out,
+so a pull starts without that stall. The panel top and bounds follow the pill
+in the same frame, with a translation until the layout pass catches up. The
+search pill text crossfades from the url text starting at the first moving
+frame when opening. The close path is unchanged.
+
+The unit tests cover the panel top and height matching the pill in the same
+frame, the search pill text being visible early in the pull, and the sheet
+views existing and being laid out invisibly before the first pull update.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  | 254 ++++++++++++++++--
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 188 +++++++++++++
+ 2 files changed, 420 insertions(+), 22 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index c5dc9154e6..80517dd7e0 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -702,6 +702,29 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 refreshSoon();
+             };
+ 
++    private boolean mPrewarmed;
++    private boolean mPrewarmScheduled;
++    private boolean mPrewarmRetryPosted;
++    private boolean mPanelTopPinned;
++    private int mPinnedPanelTop;
++    private final Handler mPrewarmHandler = new Handler(Looper.getMainLooper());
++    private final Runnable mPrewarmRetry =
++            () -> {
++                mPrewarmRetryPosted = false;
++                prewarmSheet();
++            };
++    private final Runnable mPrewarmRun =
++            () -> {
++                mPrewarmScheduled = false;
++                if (mHandlingDismiss || mOpen || mPrewarmed || mRoot != null || !isSheetChrome()) {
++                    return;
++                }
++                if (!prewarmSheet() && !mPrewarmRetryPosted) {
++                    mPrewarmRetryPosted = true;
++                    mPrewarmHandler.postDelayed(mPrewarmRetry, 300);
++                }
++            };
++
+     public BareVerticalTabsDrawer(
+             Activity activity,
+             Supplier<@Nullable TabModelSelector> selectorSupplier,
+@@ -723,6 +746,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         mCreatorsSupplier = creatorsSupplier;
+         mContentSupplier = contentSupplier;
+         registerHostCallbacks();
++        schedulePrewarm();
+     }
+ 
+     /**
+@@ -893,6 +917,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (mOpen) return;
+         TabModelSelector selector = mSelectorSupplier.get();
+         if (selector == null) return;
++        cancelPrewarm();
+         ensureViews();
+         FrameLayout root = mRoot;
+         if (root == null) return;
+@@ -1158,6 +1183,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         FrameLayout root = mRoot;
+         if (root != null) foldHaptic(root);
+         if (root != null) root.setVisibility(View.GONE);
++        mPanelTopPinned = false;
+         setBackProgress(0f);
+         mSettledState = null;
+         mImeLift = 0;
+@@ -1178,6 +1204,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     /** Releases everything. Called when the activity goes away. */
+     public void destroy() {
+         mHandlingDismiss = true;
++        cancelPrewarm();
+         unregisterHostCallbacks();
+         cancelSettle();
+         if (mBackAnimator != null) mBackAnimator.cancel();
+@@ -1367,7 +1394,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+ 
+     /** The address bar stays unfocusable while any sheet window is actually up. */
+     private boolean sheetBlocksUrlBar() {
+-        return isSheetChrome() && sheetWindowPresent() && (mOpen || mProgress > 0.001f);
++        return isSheetChrome()
++                && sheetWindowPresent()
++                && (mOpen
++                        || mProgress > 0.001f
++                        || mForceBarRect
++                        || mCloseReveal
++                        || mCloseHandoffPosted
++                        || mCloseCommit);
+     }
+ 
+     private boolean pageCardVisuallyOn() {
+@@ -1471,6 +1505,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             if (mBackCallback != null) mBackCallback.setEnabled(false);
+             FrameLayout root = mRoot;
+             if (root != null && root.getVisibility() != View.GONE) root.setVisibility(View.GONE);
++            mPanelTopPinned = false;
+             setBackProgress(0f);
+             mSettledState = null;
+             mImeLift = 0;
+@@ -1760,6 +1795,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         panel.setAccessibilityPaneTitle(mActivity.getString(R.string.bare_vtabs_title));
+         panel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+         panel.setTranslationX(-dp(MAX_WIDTH_DP));
++        panel.addOnLayoutChangeListener(
++                (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
++                    if (mPanelTopPinned) {
++                        float ty = mPinnedPanelTop - top;
++                        if (v.getTranslationY() != ty) v.setTranslationY(ty);
++                    }
++                });
+         root.addView(panel, new FrameLayout.LayoutParams(dp(MAX_WIDTH_DP), ViewGroup.LayoutParams.MATCH_PARENT));
+ 
+         // Sheet chrome: a handle and the current tab's domain. Hidden in the drawer.
+@@ -3666,15 +3708,18 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (isSheetChrome()) {
+             if (panel != null) {
+                 panel.setTranslationX(0f);
+-                panel.setTranslationY(0f);
+                 if (mSheetActions != null) mSheetActions.setTranslationY(0f);
+-                layoutSheetPanel(panel);
+-                pinPanelTopToTravellingPill(panel);
++                if (!pinPanelTopToTravellingPill(panel)) {
++                    mPanelTopPinned = false;
++                    panel.setTranslationY(0f);
++                    layoutSheetPanel(panel);
++                }
+             }
+             // The sheet overlays the page; it does not push it aside the way the drawer does.
+             if (page != null) page.setTranslationX(0f);
+             return;
+         }
++        mPanelTopPinned = false;
+         if (panel != null) {
+             panel.setTranslationY(0f);
+             panel.setTranslationX(
+@@ -4714,30 +4759,83 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+      * While the bottom-bar pill is travelling, the sheet's top edge is that pill.
+      * A panel sized only from progress leaves the real bar visible under a second pill.
+      */
+-    private void pinPanelTopToTravellingPill(Panel panel) {
+-        if (!bottomBarMorph() || mProgress <= 0.001f) return;
++    private boolean pinPanelTopToTravellingPill(Panel panel) {
++        if (!bottomBarMorph() || mProgress <= 0.001f) return false;
+         // Settled full open keeps the 8dp gap from layoutSheetPanel. The morph's first
+         // frame still sits on the bar; following that pill would drop the sheet onto it.
+-        if (settledFullBottomSheet()) return;
++        if (settledFullBottomSheet()) return false;
+         LinearLayout pill = mOriginPill;
+         FrameLayout root = mRoot;
+-        if (pill == null || root == null || root.getHeight() <= 0) return;
++        if (pill == null || root == null || root.getHeight() <= 0) return false;
+         if (pill.getParent() != root || pill.getVisibility() != View.VISIBLE || !mMorphActive) {
+-            return;
++            return false;
+         }
+-        int pillTop = Math.max(0, Math.round(pill.getTranslationY()));
++        int pillTop = Math.max(0, Math.round(pill.getTop() + pill.getTranslationY()));
+         int bottom = sheetBottomSeam();
+-        int height = root.getHeight() - bottom - pillTop;
+-        if (height < 1) return;
++        int rootH = root.getHeight();
++        if (!mGlass && root.getParent() instanceof View content && content.getHeight() > 0) {
++            int targetRootH = content.getHeight() - mOverlayTop - mOverlayBottom;
++            if (targetRootH > rootH) rootH = targetRootH;
++        }
++        int height = rootH - bottom - pillTop;
++        if (height < 1) return false;
++        int rootW = root.getWidth();
++        int width =
++                sheetWidthFor(
++                        rootW > 0
++                                ? rootW
++                                : mActivity.getResources().getDisplayMetrics().widthPixels);
+         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
+         int gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+-        if (params.height == height && params.bottomMargin == bottom && params.gravity == gravity) {
+-            return;
++        boolean paramsChanged =
++                params.width != width
++                        || params.height != height
++                        || params.bottomMargin != bottom
++                        || params.gravity != gravity;
++        if (paramsChanged) {
++            params.width = width;
++            params.height = height;
++            params.bottomMargin = bottom;
++            params.gravity = gravity;
++            panel.setLayoutParams(params);
+         }
+-        params.height = height;
+-        params.bottomMargin = bottom;
+-        params.gravity = gravity;
+-        panel.setLayoutParams(params);
++        // Update panel's bounds directly in O(1) (no synchronous RecyclerView measure/layout) so
++        // the sheet is visible at its full pinned height on the very first moving frame, not h=1.
++        // Fall back to translationY if a layout pass is already running; Panel's layout listener
++        // keeps visual top pinned and returns translationY to 0 when the layout pass catches up.
++        int panelBottom = pillTop + height;
++        if (!root.isInLayout() && !panel.isInLayout()) {
++            boolean boundsChanged = false;
++            int panelW = width == ViewGroup.LayoutParams.MATCH_PARENT ? rootW : width;
++            if (panelW > 0 && panel.getWidth() != panelW) {
++                int left = rootW > 0 ? Math.max(0, (rootW - panelW) / 2) : panel.getLeft();
++                if (left >= panel.getRight()) {
++                    panel.setRight(left + panelW);
++                    panel.setLeft(left);
++                } else {
++                    panel.setLeft(left);
++                    panel.setRight(left + panelW);
++                }
++                boundsChanged = true;
++            }
++            if (panel.getTop() != pillTop || panel.getBottom() != panelBottom) {
++                if (pillTop >= panel.getBottom()) {
++                    panel.setBottom(panelBottom);
++                    panel.setTop(pillTop);
++                } else {
++                    panel.setTop(pillTop);
++                    panel.setBottom(panelBottom);
++                }
++                boundsChanged = true;
++            }
++            if (boundsChanged && !paramsChanged) {
++                panel.requestLayout();
++            }
++        }
++        mPinnedPanelTop = pillTop;
++        mPanelTopPinned = true;
++        panel.setTranslationY(pillTop - panel.getTop());
++        return true;
+     }
+ 
+     private void layoutSheetPanel(Panel panel) {
+@@ -5033,7 +5131,113 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     public boolean wantsToolbarPull() {
+         // The side drawer keeps every toolbar gesture as it was. A card being dragged keeps the
+         // sheet where it is.
+-        return isSheetChrome() && !mDragging && mSelectorSupplier.get() != null;
++        boolean wants = isSheetChrome() && !mDragging && mSelectorSupplier.get() != null;
++        if (wants && !mOpen && !mPrewarmed && mRoot == null) prewarmSheet();
++        return wants;
++    }
++
++    private void schedulePrewarm() {
++        if (mPrewarmed || mPrewarmScheduled || mHandlingDismiss || mRoot != null) return;
++        if (!isSheetChrome()) return;
++        mPrewarmScheduled = true;
++        mPrewarmHandler.post(mPrewarmRun);
++    }
++
++    private void cancelPrewarm() {
++        if (mPrewarmScheduled) {
++            mPrewarmScheduled = false;
++            mPrewarmHandler.removeCallbacks(mPrewarmRun);
++        }
++        if (mPrewarmRetryPosted) {
++            mPrewarmRetryPosted = false;
++            mPrewarmHandler.removeCallbacks(mPrewarmRetry);
++        }
++    }
++
++    /**
++     * Builds and lays out the sheet hierarchy invisibly before the first moving drag frame so
++     * frame 1 does not stall on inflation, attachment, or the first RecyclerView card bind.
++     * Leaves the resting UI visually and interactively untouched.
++     */
++    private boolean prewarmSheet() {
++        if (mPrewarmed || mOpen || mHandlingDismiss || mRoot != null) return mPrewarmed;
++        if (mActivity.isFinishing() || mActivity.isDestroyed()) return true;
++        if (!isSheetChrome()) return false;
++        if (mSelectorSupplier.get() == null) return false;
++        ViewGroup content = mActivity.findViewById(android.R.id.content);
++        if (content == null || content.getWidth() <= 0 || content.getHeight() <= 0) {
++            return false;
++        }
++        ensureViews();
++        FrameLayout root = mRoot;
++        Panel panel = mPanel;
++        if (root == null || panel == null) return false;
++        WindowInsets windowInsets = mActivity.getWindow().getDecorView().getRootWindowInsets();
++        if (windowInsets != null) {
++            applyInsets(WindowInsetsCompat.toWindowInsetsCompat(windowInsets));
++        }
++        LinearLayoutManager layoutManager = mLayoutManager;
++        if (layoutManager != null) stackFromBottomIfListed(layoutManager);
++        applyListPlacement();
++        updateSide();
++        applyChrome();
++        mScrollToSelected = false;
++        mSnapNext = true;
++        refresh();
++        if (!glassWanted()) {
++            hostRoot(root, false);
++            root.setVisibility(View.INVISIBLE);
++        }
++        applySheetInsets();
++        applySheetBackground();
++        sizePanel(content.getWidth());
++        prewarmMeasureAndBind(root, panel, content);
++        mPrewarmed = true;
++        return true;
++    }
++
++    private void prewarmMeasureAndBind(FrameLayout root, Panel panel, View content) {
++        if (content.isInLayout() || root.isInLayout() || panel.isInLayout()) return;
++        int rootW = content.getWidth();
++        int rootH = Math.max(1, content.getHeight() - mOverlayTop - mOverlayBottom);
++        if (rootW <= 0 || rootH <= 0) return;
++        int savedFocusability = root.getDescendantFocusability();
++        root.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
++        try {
++            int halfH =
++                    Math.max(
++                            dp(240),
++                            Math.round(
++                                    BareTabSheetSnap.HALF_RATIO
++                                            * Math.max(
++                                                    1,
++                                                    rootH
++                                                            - dp(SHEET_FULL_GAP_DP)
++                                                            - sheetBottomSeam())));
++            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panel.getLayoutParams();
++            int savedH = lp.height;
++            lp.height = Math.min(rootH, halfH);
++            panel.setLayoutParams(lp);
++            root.measure(
++                    View.MeasureSpec.makeMeasureSpec(rootW, View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(rootH, View.MeasureSpec.EXACTLY));
++            root.layout(0, mOverlayTop, rootW, mOverlayTop + rootH);
++            // Restore collapsed height and bounds so frame 0 of a pull stays at progress 0.
++            lp.height = savedH;
++            layoutSheetPanel(panel);
++            int collapsedH = Math.max(1, lp.height);
++            int sheetW = lp.width > 0 ? lp.width : sheetWidthFor(rootW);
++            int panelW = sheetW == ViewGroup.LayoutParams.MATCH_PARENT ? rootW : sheetW;
++            int panelLeft = Math.max(0, (rootW - panelW) / 2);
++            int panelBottom =
++                    sheetFromTop() ? collapsedH : Math.max(collapsedH, rootH - lp.bottomMargin);
++            panel.measure(
++                    View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(collapsedH, View.MeasureSpec.EXACTLY));
++            panel.layout(panelLeft, panelBottom - collapsedH, panelLeft + panelW, panelBottom);
++        } finally {
++            root.setDescendantFocusability(savedFocusability);
++        }
+     }
+ 
+     @Override
+@@ -5733,8 +5937,15 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         CharSequence barText = real != null ? real.getText() : null;
+         boolean styled =
+                 barText != null && barText.length() > 0 && TextUtils.equals(barText, from);
+-        // Overlap the two strings. A threshold used to swap them in one frame.
+-        float swap = same ? 1f : morphEase(unitRange((shrink - 0.16f) / 0.44f));
++        // Overlap the two strings. On open, start crossfading from shrink = 0 so the search-pill
++        // label is readable within the first ~0.1 of progress; keep the close curve unchanged.
++        boolean closingCurve = mMorphClosing || mForceBarRect || mCloseReveal;
++        float swap =
++                same
++                        ? 1f
++                        : (closingCurve
++                                ? morphEase(unitRange((shrink - 0.16f) / 0.44f))
++                                : unitRange(shrink / 0.25f));
+         TextView fromView = mMorphFromText;
+         if (fromView != null) {
+             if (Math.abs(fromView.getTextSize() - size) > 0.25f) {
+@@ -10058,5 +10269,4 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             mDelayed = null;
+         }
+     }
+-
+ }
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index ad309360f2..40639ce06d 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -6845,6 +6845,194 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    @Test
++    public void testPanelTopMatchesTravellingPillTopInSameFrameWithoutExtraLayoutPass() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        TextView bar = new TextView(mActivity);
++        bar.setId(org.chromium.chrome.R.id.location_bar);
++        bar.setText("https://en.wikipedia.org/wiki/Android");
++        FrameLayout.LayoutParams barParams =
++                new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM);
++        barParams.leftMargin = px(40);
++        barParams.bottomMargin = px(64);
++        content().addView(bar, barParams);
++        try {
++            mDrawer.beginToolbarPull();
++            View root = (View) findTag("sheet_actions").getParent().getParent();
++            layoutOverlay(content(), px(400), px(800));
++            layoutOverlay(root, px(400), px(800));
++
++            // Anchor the morph on frame 1, then step without any extra layout pass.
++            mDrawer.applyProgressForTesting(0.01f);
++            View pill = originPill();
++            View panel = (View) findTag("sheet_actions").getParent();
++            assertEquals(root, pill.getParent());
++            assertEquals(View.VISIBLE, pill.getVisibility());
++            int[] firstPillAt = new int[2];
++            int[] firstPanelAt = new int[2];
++            pill.getLocationOnScreen(firstPillAt);
++            panel.getLocationOnScreen(firstPanelAt);
++            int firstExpectedH =
++                    root.getHeight() - px(12) - Math.round(pill.getTranslationY());
++            assertTrue("first pinned height=" + firstExpectedH, firstExpectedH > px(40));
++            assertEquals(
++                    "first frame panel top lags pill top",
++                    (float) firstPillAt[1],
++                    (float) firstPanelAt[1],
++                    1f);
++            assertEquals(
++                    "first frame panel height stays collapsed",
++                    (float) firstExpectedH,
++                    (float) (panel.getBottom() - panel.getTop()),
++                    1f);
++
++            int prevPanelTop = Integer.MAX_VALUE;
++            for (float p : new float[] {0.08f, 0.16f, 0.25f, 0.35f}) {
++                mDrawer.applyProgressForTesting(p);
++                assertEquals("p=" + p, root, pill.getParent());
++                assertEquals("p=" + p, View.VISIBLE, pill.getVisibility());
++                int[] pillAt = new int[2];
++                int[] panelAt = new int[2];
++                pill.getLocationOnScreen(pillAt);
++                panel.getLocationOnScreen(panelAt);
++                int expectedH =
++                        root.getHeight() - px(12) - Math.round(pill.getTranslationY());
++                assertEquals(
++                        "p=" + p + " panel top lags pill top",
++                        (float) pillAt[1],
++                        (float) panelAt[1],
++                        1f);
++                assertEquals(
++                        "p=" + p + " panel visual top",
++                        (float) Math.round(pill.getTranslationY()),
++                        panel.getTop() + panel.getTranslationY(),
++                        1f);
++                assertEquals(
++                        "p=" + p + " panel visible height",
++                        (float) expectedH,
++                        (float) (panel.getBottom() - panel.getTop()),
++                        1f);
++                assertTrue(
++                        "p=" + p + " panelTop=" + panelAt[1] + " prev=" + prevPanelTop,
++                        panelAt[1] < prevPanelTop);
++                prevPanelTop = panelAt[1];
++            }
++            // Once the layout pass catches up, translationY returns to 0 and layout top matches.
++            layoutOverlay(root, px(400), px(800));
++            assertEquals(0f, panel.getTranslationY(), 0.001f);
++            assertEquals((float) Math.round(pill.getTranslationY()), (float) panel.getTop(), 1f);
++            // Settling at half leaves the panel with zero translationY.
++            mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
++            layoutOverlay(root, px(400), px(800));
++            assertEquals(0f, panel.getTranslationY(), 0.001f);
++        } finally {
++            if (mDrawer.isOpen()) {
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++            if (bar.getParent() instanceof ViewGroup parent) parent.removeView(bar);
++        }
++    }
++
++    @Test
++    public void testSearchPillOriginCrossfadesFromStartOfOpenPullWithDifferentUrlText() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        TextView bar = new TextView(mActivity);
++        bar.setId(org.chromium.chrome.R.id.location_bar);
++        bar.setText("https://www.one.com/articles/long_page_path.html");
++        content().addView(bar, new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM));
++        try {
++            mDrawer.beginToolbarPull();
++            View root = (View) findTag("sheet_actions").getParent().getParent();
++            layoutOverlay(content(), px(400), px(800));
++            layoutOverlay(root, px(400), px(800));
++
++            // Frame 1 anchors on the bar, then small progress begins crossfading immediately.
++            mDrawer.applyProgressForTesting(0.004f);
++            mDrawer.applyProgressForTesting(0.05f);
++            TextView origin = (TextView) findTag("sheet_pill_origin");
++            TextView from = (TextView) findTag("morph_from_text");
++            assertNotNull(origin);
++            assertNotNull(from);
++            assertEquals(mSecond.getUrl().getHost(), origin.getText().toString());
++            assertTrue("origin alpha at p=0.05: " + origin.getAlpha(), origin.getAlpha() > 0.25f);
++            assertTrue("origin alpha at p=0.05: " + origin.getAlpha(), origin.getAlpha() < 0.9f);
++            assertTrue("from alpha at p=0.05: " + from.getAlpha(), from.getAlpha() > 0.1f);
++            assertTrue("from alpha at p=0.05: " + from.getAlpha(), from.getAlpha() < 0.8f);
++
++            mDrawer.applyProgressForTesting(0.10f);
++            assertTrue("origin alpha at p=0.10: " + origin.getAlpha(), origin.getAlpha() >= 0.75f);
++
++            // Close path keeps the original 0000465 dead-zone curve at p=0.05 (shrink=0.10 <= 0.16).
++            mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
++            mDrawer.close();
++            mDrawer.applyProgressForTesting(0.05f);
++            assertEquals(0f, origin.getAlpha(), 0.001f);
++            assertEquals(1f, from.getAlpha(), 0.001f);
++        } finally {
++            if (mDrawer.isOpen()) {
++                mDrawer.close();
++            }
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++            if (bar.getParent() instanceof ViewGroup parent) parent.removeView(bar);
++        }
++    }
++
++    @Test
++    public void testSheetViewsArePrewarmedAndLaidOutInvisibleBeforeFirstPullUpdate() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        layoutOverlay(content(), px(400), px(800));
++        BareVerticalTabsDrawer fresh = null;
++        try {
++            assertTrue(mDrawer.wantsToolbarPull());
++            assertFalse(mDrawer.isOpen());
++            assertEquals(0f, mDrawer.progressForTesting(), 0.001f);
++
++            View actions = findTag("sheet_actions");
++            assertNotNull("sheet views must be prewarmed before pull", actions);
++            View panel = (View) actions.getParent();
++            View root = (View) panel.getParent();
++            assertEquals(content(), root.getParent());
++            assertEquals(View.INVISIBLE, root.getVisibility());
++            assertFalse(root.isShown());
++            assertTrue("prewarmed rootW=" + root.getWidth(), root.getWidth() > 0);
++            assertTrue("prewarmed rootH=" + root.getHeight(), root.getHeight() > 0);
++            assertTrue("collapsed panelH=" + panel.getHeight(), panel.getHeight() <= 1);
++            TextView origin = (TextView) findTag("sheet_pill_origin");
++            assertNotNull(origin);
++            assertEquals(mSecond.getUrl().getHost(), origin.getText().toString());
++
++            // Starting the pull exposes the already laid-out root before any updateToolbarPull.
++            mDrawer.beginToolbarPull();
++            assertTrue(mDrawer.isOpen());
++            assertEquals(View.VISIBLE, root.getVisibility());
++            assertTrue(root.getWidth() > 0 && root.getHeight() > 0);
++
++            // Idle prewarm on a fresh drawer also creates and lays out the sheet invisibly.
++            mDrawer.close();
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++            assertEquals(1, countTag("sheet_actions"));
++            fresh = new BareVerticalTabsDrawer(mActivity, () -> mSelector, () -> mCreators);
++            ShadowLooper.idleMainLooper();
++            assertFalse(fresh.isOpen());
++            assertEquals(0f, fresh.progressForTesting(), 0.001f);
++            assertEquals(2, countTag("sheet_actions"));
++        } finally {
++            if (fresh != null) fresh.destroy();
++            if (mDrawer.isOpen()) {
++                mDrawer.close();
++                mDrawer.finishAnimationForTesting();
++                ShadowLooper.idleMainLooper();
++            }
++        }
++    }
++
+     private void settleSheetSpring() {
+         for (int i = 0; i < 300; i++) {
+             if (!mDrawer.sheetSpringRunningForTesting()) return;
+-- 
+2.34.1
+
