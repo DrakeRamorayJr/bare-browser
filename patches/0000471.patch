@@ -1,0 +1,228 @@
+From c6fec794ddb910a3132c7eb8b54a66139778b389 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:15:22 +0000
+Subject: [PATCH] Bare: stop the bottom tab sheet jumping on the first frame of
+ a close
+
+Closing from half or full stepped the sheet window up by the nav inset, dropped the panel under the bar cover so the action row vanished, and moved the panel top by the handle padding when the pill left the handle. Follow the button row for the window bottom, keep the panel above the cover until the hand-off, and keep the pill parked in the handle until the travel curve meets the panel top.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  | 69 ++++++++++++--
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 91 +++++++++++++++++++
+ 2 files changed, 150 insertions(+), 10 deletions(-)
+ mode change 100644 => 100755 chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+ mode change 100644 => 100755 chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+old mode 100644
+new mode 100755
+index 27d93ffcb6..e88d9a6191
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -2509,10 +2509,21 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                         // the sheet window to the physical bottom edge; mSheetActions adds
+                         // the nav inset as bottom padding so its buttons stay above the nav bar.
+                         int slide = buttonBarSlidePx();
+-                        bottom =
+-                                mOpen && buttonBarGone() >= 0.999f
+-                                        ? 0
+-                                        : Math.max(mBottomInset, buttons - slide);
++                        int slidBottom = Math.max(mBottomInset, buttons - slide);
++                        // Open, once the row is gone, the window reaches the screen
++                        // bottom. A close used to take the other branch on the first
++                        // frame, while progress was still the open value, and the
++                        // window stepped up by the nav inset. Follow the row back
++                        // down instead: bottom is 0 while the row is fully gone and
++                        // grows to the resting inset as it returns.
++                        float gone = buttonBarGone();
++                        if (mOpen && gone >= 0.999f) {
++                            bottom = 0;
++                        } else if (isCloseButtonBarFadePath()) {
++                            bottom = Math.round(slidBottom * (1f - gone));
++                        } else {
++                            bottom = slidBottom;
++                        }
+                         mSheetBottomLift = Math.round((address - buttons) * (1f - fade));
+                     } else {
+                         bottom = resting;
+@@ -2741,15 +2752,25 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     }
+ 
+     /**
+-     * Raises the bottom-bar sheet panel above {@code mBottomBarCover} (20dp) while opening so
+-     * the opaque bar cover never cuts the tab cards or action row. {@link #morphPillZ()} keeps
+-     * the travelling pill above the panel, and shadows stay off via transparent shadow colours
+-     * and zero outline alpha. Closing resets translationZ to 0 so the close hand-off is unchanged.
++     * Raises the bottom-bar sheet panel above {@code mBottomBarCover} (20dp) so the opaque bar
++     * cover never cuts the tab cards or action row. {@link #morphPillZ()} keeps the travelling
++     * pill above the panel, and shadows stay off via transparent shadow colours and zero outline
++     * alpha. A close that started at half or full keeps that z until the hand-off. A close that
++     * started below half, and the hand-off itself, reset translationZ to 0.
+      */
+     private void updateSheetPanelZ() {
+         Panel panel = mPanel;
+         if (panel == null) return;
+-        float z = bottomBarMorph() && mOpen ? dp(21) : 0f;
++        // close() shows the cover before progress moves. Dropping z on that frame
++        // lets the cover paint the action row for the rest of the close. Keep the
++        // sheet above it until the hand-off when this close started at half or full.
++        // A close that started below half stays at 0, matching the opening-pull test.
++        boolean aboveCover =
++                mOpen
++                        || (isCloseButtonBarFadePath()
++                                && mCloseBarStartProgress
++                                        >= BareTabSheetSnap.HALF_RATIO - 0.001f);
++        float z = bottomBarMorph() && aboveCover ? dp(21) : 0f;
+         if (panel.getTranslationZ() != z) panel.setTranslationZ(z);
+         if (z > 0f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+             if (panel.getOutlineAmbientShadowColor() != Color.TRANSPARENT) {
+@@ -7118,6 +7139,34 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (id != 0) fadeToolbarPiece(id, alpha, scale);
+     }
+ 
++    /**
++     * Half and full keep the pill in the handle. A close leaves that slot as soon as
++     * smoothstep drops below 1, while the pill is still one handle-padding below the
++     * progress panel top. Pinning the panel to the pill on that frame shortens the sheet
++     * by the padding. Stay parked until the travel position meets the progress top.
++     */
++    private boolean keepPillParkedInHandle(
++            LinearLayout pill, FrameLayout root, float eased, int startH, int endH) {
++        if (eased >= 1f && mProgress >= BareTabSheetSnap.HALF_RATIO - 0.001f) return true;
++        if (!mMorphClosing || mHandleRow == null || pill.getParent() != mHandleRow) return false;
++        int rootH = Math.max(0, root.getHeight());
++        int pad = mHandleRow.getPaddingTop();
++        float startTop = mBarTopPx;
++        if (mBarWidthPx <= 0) {
++            startTop = Math.max(0, rootH - mSheetBottomLift - startH);
++        }
++        int stableRange = Math.max(1, rootH - dp(SHEET_FULL_GAP_DP) - sheetBottomSeam());
++        int halfH = Math.round(BareTabSheetSnap.HALF_RATIO * stableRange);
++        int halfTop = rootH - sheetBottomSeam() - halfH;
++        float endTop = halfTop + pad;
++        int travelH = Math.max(1, Math.round(lerp(startH, endH, eased)));
++        float travelTop = lerp(startTop + startH / 2f, endTop + endH / 2f, eased) - travelH / 2f;
++        int layoutH = Math.max(1, Math.round(mProgress * sheetRangeHeight()));
++        int lift = mSheetBottomLift + sheetBottomSeam();
++        int layoutTop = rootH - lift - layoutH;
++        return travelTop >= layoutTop - 0.5f;
++    }
++
+     /**
+      * One object, from the location bar rect to the 32dp pill on the sheet top. The real bar is
+      * hidden while this is up. At the half detent the pill is parked in the handle row.
+@@ -7242,7 +7291,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         applyBottomSheetFamilyColors();
+         // Below half the list can overlap the handle row, so the pill rides the sheet top on
+         // the root, above the cards, and is parked in the handle row only from half up.
+-        if (eased >= 1f && mProgress >= BareTabSheetSnap.HALF_RATIO - 0.001f) {
++        if (keepPillParkedInHandle(pill, root, eased, startH, endH)) {
+             settlePillIconsInFlow();
+             clearMorphFloats();
+             parkPillInHandleRow(pill, width, height);
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+old mode 100644
+new mode 100755
+index f4297da6b2..69585606d7
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -6360,6 +6360,97 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    /**
++     * Closing from half used to flip {@code mOpen} before progress moved. The sheet window
++     * stepped up by the nav inset on that frame, and the bar cover painted over the action
++     * row for the rest of the close. The open edge and the row's z-order stay until the
++     * fade actually moves.
++     */
++    @Test
++    public void testCloseStartAtHalfKeepsTheOpenSheetEdgeAndActionRowAboveTheCover() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            int nav = px(24);
++            View root = layOutStackedBottomBar(37, BareTabSheetSnap.HALF_RATIO);
++            mDrawer.setBottomInsetForTesting(nav);
++            mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
++            layoutOverlay(root, px(400), px(800));
++
++            View actions = findTag("sheet_actions");
++            View panel = (View) actions.getParent();
++            View cover = findTag("sheet_bottom_bar_cover");
++            assertNotNull(cover);
++            FrameLayout.LayoutParams rootParams =
++                    (FrameLayout.LayoutParams) root.getLayoutParams();
++            int openMargin = rootParams.bottomMargin;
++            int openPad = actions.getPaddingBottom();
++            int openHeight = ((FrameLayout.LayoutParams) panel.getLayoutParams()).height;
++            int openTop = panel.getTop();
++            assertEquals(0, openMargin);
++            assertEquals(px(16) + nav, openPad);
++            assertEquals(View.GONE, cover.getVisibility());
++            assertTrue(panel.getZ() > cover.getZ());
++
++            startTheClose();
++            mDrawer.applyProgressForTesting(mDrawer.progressForTesting());
++            rootParams = (FrameLayout.LayoutParams) root.getLayoutParams();
++            assertEquals(openMargin, rootParams.bottomMargin);
++            assertEquals(openPad, actions.getPaddingBottom());
++            assertEquals(
++                    openHeight, ((FrameLayout.LayoutParams) panel.getLayoutParams()).height);
++            layoutOverlay(root, px(400), px(800));
++            assertEquals(openTop, panel.getTop(), 1f);
++            assertEquals(0f, panel.getTranslationY(), 0.5f);
++            assertEquals(View.VISIBLE, cover.getVisibility());
++            assertTrue(
++                    "panelZ=" + panel.getZ() + " coverZ=" + cover.getZ(),
++                    panel.getZ() > cover.getZ());
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    /**
++     * Just under half, smoothstep leaves 1, so the pill leaves the handle. It is still
++     * one handle-padding below the progress top. Pinning the panel to that pill dropped
++     * the sheet by the padding on the first close frame. The panel top stays with progress.
++     */
++    @Test
++    public void testCloseFromHalfDoesNotDropThePanelByTheHandlePadding() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            View root = layOutStackedBottomBar(37, BareTabSheetSnap.HALF_RATIO);
++            View actions = findTag("sheet_actions");
++            View panel = (View) actions.getParent();
++            View handle = findTag("sheet_handle_row");
++            View pill = originPill();
++            assertEquals(handle, pill.getParent());
++            int pad = handle.getPaddingTop();
++            assertTrue("handle pad " + pad, pad >= px(10));
++            int openTop = panel.getTop();
++
++            startTheClose();
++            mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO - 0.0005f);
++            layoutOverlay(root, px(400), px(800));
++
++            int dropped = panel.getTop() - openTop;
++            assertTrue(
++                    "top dropped "
++                            + dropped
++                            + " handle pad "
++                            + pad
++                            + " openTop "
++                            + openTop
++                            + " now "
++                            + panel.getTop(),
++                    dropped < pad / 2);
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
+     @Test
+     public void testGlassLagFrameDoesNotStretchPanelFullScreenWhenOriginPillLeftOnRoot() {
+         setAddressBarOnTop(false);
+-- 
+2.34.1
+
