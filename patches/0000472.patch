@@ -1,0 +1,184 @@
+From 8baff0c3ecd22b799f0a376a7c05b9ac706e197b Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:20:43 +0000
+Subject: [PATCH] Bare: stop the dark band under the bottom tab sheet on the
+ first frame of a flick open
+
+On the frame the glass window grows into the gesture inset, the bar cover still had the old short height and left a gap above the seam fill, so the page scrim showed through as a dark band, and its black shadow fell into the inset. Open the cover without a shadow and set its bottom to the new height on that same draw.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  | 41 +++++++++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 55 ++++++++++++++++++-
+ 2 files changed, 91 insertions(+), 5 deletions(-)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index e88d9a6191..be8d089e82 100755
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -400,7 +400,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     /** Progress and open-curve travel latched when a close begins, for continuous row fade-in. */
+     private float mCloseBarStartProgress;
+     private float mCloseBarStartGone;
+-    /** Zero-alpha outline so the close bar cover keeps its Z order without casting a gray shadow. */
++    /** Zero-alpha outline so the bar cover keeps its Z order without casting a shadow. */
+     private static final ViewOutlineProvider NO_SHADOW_OUTLINE =
+             new ViewOutlineProvider() {
+                 @Override
+@@ -3061,6 +3061,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         paintNavigationBar(window, color, true);
+     }
+ 
++
+     private void restoreSheetNavigationBar() {
+         clipBackdropOffNavInset();
+         restorePageParentGap();
+@@ -7720,6 +7721,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+      * painting that pill for a frame after it is set invisible. An opaque patch in the
+      * toolbar colour hides it. The morph pill is drawn above this patch.
+      */
++
+     private void layoutBottomBarCover() {
+         if (!bottomBarMorph()) return;
+         FrameLayout root = mRoot;
+@@ -7731,6 +7733,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             cover.setTag("sheet_bottom_bar_cover");
+             cover.setClickable(false);
+             cover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
++            // Shadowless before the first elevation, so the open frame cannot flash one.
++            cover.setOutlineProvider(NO_SHADOW_OUTLINE);
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++                cover.setOutlineAmbientShadowColor(Color.TRANSPARENT);
++                cover.setOutlineSpotShadowColor(Color.TRANSPARENT);
++            }
+             mBottomBarCover = cover;
+         }
+         boolean closePath = isCloseBarHandoffPath();
+@@ -7808,7 +7816,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         }
+         float z = dp(20);
+         if (cover.getElevation() != z) cover.setElevation(z);
+-        applyBottomBarCoverShadow(cover, closePath);
++        // The open path used to keep a black spot shadow. It draws under the cover
++        // into the gesture inset for the frame before the cover fills that inset.
++        applyBottomBarCoverShadow(cover, /* suppressShadow= */ true);
+         cover.setTranslationX(0f);
+         cover.setTranslationY(top);
+         float coverAlpha = coverHandoffAlpha();
+@@ -7824,6 +7834,33 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             laid.width = coverW;
+             cover.setLayoutParams(laid);
+         }
++        // setLayoutParams does not change the measured height until the next
++        // layout. On the frame the glass window grows into the gesture inset,
++        // translationY is already the new top and the old height still ends one
++        // seam above the seam fill. The page scrim shows through that seam.
++        // A layout already in progress can also measure the previous height
++        // after this returns, so the pre-draw pass applies it again.
++        if (coverH > 0 && cover.getHeight() != coverH) {
++            final int wantH = coverH;
++            final View coverView = cover;
++            coverView.setBottom(coverView.getTop() + wantH);
++            ViewTreeObserver observer = root.getViewTreeObserver();
++            if (observer.isAlive()) {
++                observer.addOnPreDrawListener(
++                        new ViewTreeObserver.OnPreDrawListener() {
++                            @Override
++                            public boolean onPreDraw() {
++                                if (observer.isAlive()) {
++                                    observer.removeOnPreDrawListener(this);
++                                }
++                                if (coverView.getHeight() != wantH) {
++                                    coverView.setBottom(coverView.getTop() + wantH);
++                                }
++                                return true;
++                            }
++                        });
++            }
++        }
+         hideBottomButtonCover();
+         tickGhostCover(root);
+     }
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 69585606d7..5e19423e4e 100755
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -4268,7 +4268,6 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
+-
+     @Test
+     public void testTheBottomSheetBackdropClearsTheNavigationInset() {
+         setAddressBarOnTop(false);
+@@ -5028,10 +5027,16 @@ public class BareVerticalTabsDrawerUnitTest {
+         View cover = findTag("sheet_bottom_bar_cover");
+         assertNotNull(cover);
+         assertEquals(View.VISIBLE, cover.getVisibility());
+-        assertEquals(ViewOutlineProvider.BACKGROUND, cover.getOutlineProvider());
++        // Same zero-alpha outline as the close. A black spot shadow on this cover
++        // is the darker gesture strip on the first open frame.
++        assertNotEquals(ViewOutlineProvider.BACKGROUND, cover.getOutlineProvider());
+         Outline openOutline = new Outline();
+         cover.getOutlineProvider().getOutline(cover, openOutline);
+-        assertEquals(1f, openOutline.getAlpha(), 0.001f);
++        assertEquals(0f, openOutline.getAlpha(), 0.001f);
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++            assertEquals(0, cover.getOutlineSpotShadowColor());
++            assertEquals(0, cover.getOutlineAmbientShadowColor());
++        }
+         assertEquals(
+                 (float) (bar.getTop() - bar.getHeight() - px(16)), cover.getTranslationY(), 1f);
+         assertEquals(0xFFE0E0E0, drawableColor(cover.getBackground()));
+@@ -5625,6 +5630,50 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    @Test
++    public void testOpeningCoverDoesNotCastAShadowIntoTheGestureInset() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            layOutStackedBottomBar(37, 0.2f);
++            View cover = findTag("sheet_bottom_bar_cover");
++            assertNotNull(cover);
++            assertEquals(View.VISIBLE, cover.getVisibility());
++            assertEquals(px(20), cover.getElevation(), 0.5f);
++            assertNotEquals(ViewOutlineProvider.BACKGROUND, cover.getOutlineProvider());
++            Outline outline = new Outline();
++            cover.getOutlineProvider().getOutline(cover, outline);
++            assertEquals(0f, outline.getAlpha(), 0.001f);
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++                assertEquals(0, cover.getOutlineSpotShadowColor());
++                assertEquals(0, cover.getOutlineAmbientShadowColor());
++            }
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
++    @Test
++    public void testOpeningCoverFillsTheGestureInsetBeforeTheNextLayout() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        try {
++            View root = layOutStackedBottomBar(37, 0.2f);
++            View cover = findTag("sheet_bottom_bar_cover");
++            assertNotNull(cover);
++            assertEquals(View.VISIBLE, cover.getVisibility());
++            // The window has grown, but this draw still has the previous short cover.
++            cover.setBottom(cover.getTop() + px(48));
++            assertEquals(px(48), cover.getHeight());
++            mDrawer.applyProgressForTesting(0.4f);
++            int span = root.getHeight() - Math.round(cover.getTranslationY());
++            assertTrue("span " + span, span > px(48));
++            assertEquals(span, cover.getHeight());
++        } finally {
++            removeStackedBottomChrome();
++        }
++    }
++
+     @Test
+     public void testOpeningSeamDoesNotJumpWhenTheCoverYields() {
+         setAddressBarOnTop(false);
+-- 
+2.34.1
+
