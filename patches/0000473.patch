@@ -1,0 +1,287 @@
+From 4d5b593461911e8a678e45a9bc6985e418abcf12 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:58:18 +0000
+Subject: [PATCH] Bare: never slice a tab card on the action row while the
+ bottom tab sheet is pulled
+
+The list holder ends at the action row and clips the grid, so a row that did not fit was cut flat through its thumbnails at about 18 to 45 percent open. A row whose bottom would pass the clip by more than the rounded-corner tip is now not drawn until the whole card fits. Cards stay full size, and the resting half and full layouts are unchanged.
+---
+ .../browser/bare/BareVerticalTabsDrawer.java  | 112 +++++++++++++++++
+ .../bare/BareVerticalTabsDrawerUnitTest.java  | 117 ++++++++++++++++++
+ 2 files changed, 229 insertions(+)
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index be8d089e82..0662f95763 100755
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -651,6 +651,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private @Nullable View mLiftedCard;
+     private boolean mScrollToSelected;
+     private boolean mGrid;
++    // Grid cards kept in the list but not drawn, until the whole row fits above the action row.
++    private final List<View> mGridRowsHiddenUntilFit = new ArrayList<>();
+     private int mTopInset;
+     private int mBottomInset;
+     private int mPanelWidth;
+@@ -1895,6 +1897,16 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         TabAdapter adapter = new TabAdapter();
+         adapter.setHasStableIds(true);
+         list.setAdapter(adapter);
++        list.addOnLayoutChangeListener(
++                (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
++                        revealPartialGridRows());
++        list.addOnScrollListener(
++                new RecyclerView.OnScrollListener() {
++                    @Override
++                    public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
++                        revealPartialGridRows();
++                    }
++                });
+         listHolder.addView(
+                 list,
+                 new FrameLayout.LayoutParams(
+@@ -2226,6 +2238,103 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         list.setLayoutParams(params);
+     }
+ 
++    /**
++     * How far a grid row may cross the list clip and still count as whole. Cards round at 16dp.
++     * A resting half stop crosses by about 4 device px, inside 6dp, and keeps every card. The
++     * page picture ends 5dp above the card bottom, so this tip is the rounded corner, not a
++     * flat cut through the card. Past it the row is not drawn.
++     */
++    private static final float GRID_ROW_CLIP_TIP_DP = 6f;
++
++    /**
++     * The list holder ends at the action row and clips the grid. A row that would be sliced there
++     * is not drawn until the whole card fits above that edge. Scale stays 1, so there is no mini
++     * card. A row that already fits is not touched, so a swipe fade on it stays.
++     */
++    private void revealPartialGridRows() {
++        RecyclerView list = mList;
++        if (list == null) return;
++        if (mDragging || !isSheetChrome() || !mGrid) {
++            releaseGridRowsHiddenUntilFit();
++            return;
++        }
++        releaseTrackedRowsThatLeft(list);
++        int clip = list.getHeight();
++        View holder = list.getParent() instanceof View parent ? parent : null;
++        if (holder != null) {
++            int visible = holder.getHeight() - list.getTop();
++            if (visible > 0 && visible < clip) clip = visible;
++        }
++        int tip = dp(GRID_ROW_CLIP_TIP_DP);
++        int count = list.getChildCount();
++        for (int i = 0; i < count; i++) {
++            View child = list.getChildAt(i);
++            int rowTop = child.getTop();
++            int rowBottom = child.getBottom();
++            for (int j = 0; j < count; j++) {
++                View other = list.getChildAt(j);
++                if (other.getTop() == rowTop) {
++                    rowBottom = Math.max(rowBottom, other.getBottom());
++                }
++            }
++            int rowHeight = rowBottom - rowTop;
++            if (rowHeight <= 0) continue;
++            if (clip <= 0 || rowBottom > clip + tip) {
++                hideGridRowUntilItFits(child);
++            } else {
++                releaseGridRowIfWeHidIt(child);
++            }
++        }
++    }
++
++    /** Alpha 0, scale 1. The view stays in the list so recycling and swipe-dismiss still see it. */
++    private void hideGridRowUntilItFits(View child) {
++        if (child.getScaleX() != 1f) child.setScaleX(1f);
++        if (child.getScaleY() != 1f) child.setScaleY(1f);
++        if (child.getAlpha() != 0f) child.setAlpha(0f);
++        if (!mGridRowsHiddenUntilFit.contains(child)) mGridRowsHiddenUntilFit.add(child);
++    }
++
++    /**
++     * Puts back a row this pass hid earlier. A full-size row we never hid is left alone, so its
++     * swipe-to-dismiss fade is not cleared.
++     */
++    private void releaseGridRowIfWeHidIt(View child) {
++        if (!mGridRowsHiddenUntilFit.remove(child)) return;
++        child.setScaleX(1f);
++        child.setScaleY(1f);
++        child.setAlpha(1f);
++    }
++
++    private void releaseGridRowsHiddenUntilFit() {
++        for (int i = mGridRowsHiddenUntilFit.size() - 1; i >= 0; i--) {
++            View child = mGridRowsHiddenUntilFit.get(i);
++            child.setScaleX(1f);
++            child.setScaleY(1f);
++            child.setAlpha(1f);
++        }
++        mGridRowsHiddenUntilFit.clear();
++    }
++
++    private void releaseTrackedRowsThatLeft(RecyclerView list) {
++        int count = list.getChildCount();
++        for (int i = mGridRowsHiddenUntilFit.size() - 1; i >= 0; i--) {
++            View child = mGridRowsHiddenUntilFit.get(i);
++            boolean present = false;
++            for (int j = 0; j < count; j++) {
++                if (list.getChildAt(j) == child) {
++                    present = true;
++                    break;
++                }
++            }
++            if (present) continue;
++            mGridRowsHiddenUntilFit.remove(i);
++            child.setScaleX(1f);
++            child.setScaleY(1f);
++            child.setAlpha(1f);
++        }
++    }
++
+     private LinearLayoutManager newLayoutManager() {
+         // Two to a row in the grid, one in the list.
+         return mGrid ? new GridLayoutManager(mActivity, 2) : new LinearLayoutManager(mActivity);
+@@ -3744,6 +3853,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             }
+             // The sheet overlays the page; it does not push it aside the way the drawer does.
+             if (page != null) page.setTranslationX(0f);
++            // A spring can settle without a new list layout. Re-apply so a row hidden on the
++            // way is drawn again once the whole card fits.
++            revealPartialGridRows();
+             return;
+         }
+         mPanelTopPinned = false;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 5e19423e4e..5abe294ed5 100755
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -7257,6 +7257,123 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    @Test
++    public void testAShortGridRowStaysHiddenUntilTheWholeCardFitsAboveTheActionRow() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        mDrawer.open();
++        mDrawer.finishAnimationForTesting();
++        View actions = findTag("sheet_actions");
++        assertNotNull(actions);
++        View root = (View) ((View) actions.getParent()).getParent();
++        layoutOverlay(root, 1080, 2400);
++        int tip =
++                Math.round(6f * mActivity.getResources().getDisplayMetrics().density);
++
++        float progress = 0.22f;
++        RecyclerView list = null;
++        View card = null;
++        int overflow = 0;
++        for (int i = 0; i < 20; i++) {
++            mDrawer.applyProgressForTesting(progress);
++            layoutOverlay(root, 1080, 2400);
++            list = find(content(), RecyclerView.class);
++            assertNotNull(list);
++            if (list.getChildCount() > 0) {
++                card = list.getChildAt(0);
++                overflow = card.getBottom() - list.getHeight();
++                if (list.getHeight() > 0 && overflow > tip) break;
++            }
++            progress -= 0.012f;
++        }
++        assertNotNull(list);
++        assertNotNull(card);
++        assertTrue(
++                "no sliced row p="
++                        + progress
++                        + " listH="
++                        + list.getHeight()
++                        + " bottom="
++                        + card.getBottom()
++                        + " tip="
++                        + tip,
++                overflow > tip);
++        assertHiddenUntilItFits(card, "sliced");
++
++        boolean sawTip = false;
++        for (int i = 0; i < 80 && progress < BareTabSheetSnap.HALF_RATIO; i++) {
++            progress += 0.004f;
++            mDrawer.applyProgressForTesting(progress);
++            layoutOverlay(root, 1080, 2400);
++            list = find(content(), RecyclerView.class);
++            card = list.getChildAt(0);
++            overflow = card.getBottom() - list.getHeight();
++            if (overflow > tip) {
++                assertHiddenUntilItFits(card, "still sliced");
++                continue;
++            }
++            if (overflow > 0) {
++                sawTip = true;
++                assertFullSizeRow(card, "tip");
++            }
++            break;
++        }
++        assertTrue(
++                "tip window missed, overflow=" + overflow + " tip=" + tip, sawTip);
++
++        for (int i = 0; i < 80 && card.getBottom() > list.getHeight(); i++) {
++            progress += 0.008f;
++            mDrawer.applyProgressForTesting(progress);
++            layoutOverlay(root, 1080, 2400);
++            list = find(content(), RecyclerView.class);
++            card = list.getChildAt(0);
++        }
++        assertTrue(
++                "fitting bottom=" + card.getBottom() + " listH=" + list.getHeight(),
++                card.getBottom() <= list.getHeight());
++        assertFullSizeRow(card, "fitting");
++
++        mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
++        layoutOverlay(root, 1080, 2400);
++        list = find(content(), RecyclerView.class);
++        assertSettledGridCardsFullSize(list, "half");
++        int halfOverflow = 0;
++        for (int i = 0; i < list.getChildCount(); i++) {
++            halfOverflow =
++                    Math.max(halfOverflow, list.getChildAt(i).getBottom() - list.getHeight());
++        }
++        assertTrue("half overflow " + halfOverflow + " tip " + tip, halfOverflow <= tip);
++
++        mDrawer.finishSheetDragForTesting(-10_000f);
++        mDrawer.finishAnimationForTesting();
++        layoutOverlay(root, 1080, 2400);
++        list = find(content(), RecyclerView.class);
++        assertSettledGridCardsFullSize(list, "full");
++    }
++
++    private void assertHiddenUntilItFits(View child, String where) {
++        assertEquals(where + " scaleX", 1f, child.getScaleX(), 0.001f);
++        assertEquals(where + " scaleY", 1f, child.getScaleY(), 0.001f);
++        assertEquals(where + " alpha", 0f, child.getAlpha(), 0.001f);
++    }
++
++    private void assertFullSizeRow(View child, String where) {
++        assertEquals(where + " scaleX", 1f, child.getScaleX(), 0.001f);
++        assertEquals(where + " scaleY", 1f, child.getScaleY(), 0.001f);
++        assertEquals(where + " alpha", 1f, child.getAlpha(), 0.001f);
++    }
++
++    private void assertSettledGridCardsFullSize(RecyclerView list, String where) {
++        assertTrue(where + " has cards", list.getChildCount() > 0);
++        for (int i = 0; i < list.getChildCount(); i++) {
++            View child = list.getChildAt(i);
++            assertEquals(where + " scaleX", 1f, child.getScaleX(), 0.001f);
++            assertEquals(where + " scaleY", 1f, child.getScaleY(), 0.001f);
++            assertEquals(where + " alpha", 1f, child.getAlpha(), 0.001f);
++            assertEquals(where + " ty", 0f, child.getTranslationY(), 0.001f);
++        }
++    }
++
+     private void settleSheetSpring() {
+         for (int i = 0; i < 300; i++) {
+             if (!mDrawer.sheetSpringRunningForTesting()) return;
+-- 
+2.34.1
+
