@@ -6,14 +6,14 @@ Subject: [PATCH] Bare: sheet open tracks the finger 1:1 through the whole pull
 
 The bottom tab sheet top now follows the finger measured in screen space, one pixel per pixel, from the first frame to full, with no backward motion at any point of the pull or on the way back. The glass window bottom ramps down continuously instead of snapping once the button row is gone, and the panel top no longer sags while that window bottom falls. Below half, finger travel maps to progress at 1 / (range - stack / half) per pixel and the panel gives the bar's stack back linearly as progress goes from 0 to half, so the top is the start top minus the finger travel. Above half the map is 1 / range with no shift. The map and the panel height share one settled range, so a finger position gives one progress while the window bottom ramps and the window agrees with the shift on every frame. Half and full settle where they did, and the close path, flick, back and the snap rules are unchanged. A bottom inset the sheet window reports for itself is bounded, since a short window reports the screen below it. A size follow that flips between the same two heights at one progress ends after a few turns instead of relaying out every frame.
 ---
- .../browser/bare/BareVerticalTabsDrawer.java       |  542 ++++++-
- .../bare/BareVerticalTabsDrawerUnitTest.java       | 1425 ++++++++++++++++++++-
- .../chrome/browser/ui/bottombar/BottomBarView.java |   18 +-
- .../ui/bottombar/BottomBarViewUnitTest.java        |  132 +++
- 4 files changed, 2026 insertions(+), 91 deletions(-)
+ .../browser/bare/BareVerticalTabsDrawer.java       |  561 +++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java       | 1482 ++++++++++++++++++++
+ .../chrome/browser/ui/bottombar/BottomBarView.java |   18 
+ .../ui/bottombar/BottomBarViewUnitTest.java        |  132 ++
+ 4 files changed, 2102 insertions(+), 91 deletions(-)
 
 diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-index b3e3d23a2a..ef216beed6 100755
+index b3e3d23a2a..c62cf0ea47 100755
 --- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 @@ -216,6 +216,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
@@ -688,7 +688,40 @@ index b3e3d23a2a..ef216beed6 100755
      /** Open-path curve: clears the five-button row over the first 35% of opening. */
      private static float openButtonBarGone(float progress) {
          float shrink = Math.min(1f, Math.max(0f, progress) / BareTabSheetSnap.HALF_RATIO);
-@@ -8904,16 +9310,34 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7999,6 +8405,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             coverH += top;
+             top = 0;
+         }
++        coverH += openingWindowGrowthPx(root, closePath);
+         float z = dp(20);
+         if (cover.getElevation() != z) cover.setElevation(z);
+         // The open path used to keep a black spot shadow. It draws under the cover
+@@ -8050,6 +8457,24 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         tickGhostCover(root);
+     }
+ 
++    /**
++     * How far the sheet window already reaches below the root's laid-out bottom. While the
++     * window bottom ramps down through the chrome the window is placed before the root is
++     * laid out to match, so for a frame or more the root ends above the window bottom and
++     * nothing in the root paints that strip: the scrim and the page show through it. The bar
++     * cover is the opaque surface under the sheet, so it takes that strip too and the window
++     * clips whatever it still has to grow into.
++     */
++    private int openingWindowGrowthPx(FrameLayout root, boolean closePath) {
++        if (!mOpeningAnchorActive || closePath || !mOpen || !mGlass) return 0;
++        View content = mActivity.findViewById(android.R.id.content);
++        int contentH =
++                content != null && content.getHeight() > 0 ? content.getHeight() : mCachedContentH;
++        if (contentH <= 0) return 0;
++        int windowH = contentH - Math.max(0, mOverlayTop) - Math.max(0, mOverlayBottom);
++        return Math.max(0, windowH - root.getHeight());
++    }
++
+     private boolean isCloseBarHandoffPath() {
+         return mMorphClosing || mForceBarRect || mCloseReveal;
+     }
+@@ -8904,16 +9329,34 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          layoutOriginPill();
          if (!changed && top == mOverlayTop && bottom == mOverlayBottom) return;
          FrameLayout root = mRoot;
@@ -732,7 +765,7 @@ index b3e3d23a2a..ef216beed6 100755
      /**
       * Whether a tab titled {@code title} at {@code url} matches {@code query}: every word of the
 diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-index 3678dd8ea0..c954f828fa 100755
+index 3678dd8ea0..fd0f8898b5 100755
 --- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 +++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 @@ -1254,7 +1254,11 @@ public class BareVerticalTabsDrawerUnitTest {
@@ -756,7 +789,7 @@ index 3678dd8ea0..c954f828fa 100755
      private TextView barWithInsetText() {
          TextView bar = new TextView(mActivity);
          bar.setId(org.chromium.chrome.R.id.location_bar);
-@@ -6805,6 +6810,1365 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -6805,6 +6810,1422 @@ public class BareVerticalTabsDrawerUnitTest {
          }
      }
  
@@ -1200,6 +1233,63 @@ index 3678dd8ea0..c954f828fa 100755
 +                }
 +            }
 +            assertTrue("pull reached p=" + reached, reached > 0.3f);
++            assertTrue(failures.toString(), failures.length() == 0);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /**
++     * The window bottom ramps down through the chrome while the root is laid out a few samples
++     * late. The part of the window below the root's old bottom has no sheet surface in it, so
++     * the scrim and the page showed there for a frame as a strip at the screen bottom. The bar
++     * cover under the sheet reaches the window bottom on every opening sample, at any lag.
++     */
++    @Test
++    public void testOpeningPullSheetSurfaceReachesTheWindowBottomWhileTheRootLags() {
++        for (int lag : new int[] {0, 1, 2, 3}) {
++            assertCoverReachesWindowBottomWithRootLag(lag);
++        }
++    }
++
++    private void assertCoverReachesWindowBottomWithRootLag(int lag) {
++        View root = openGlassBottomPull();
++        try {
++            java.util.ArrayList<Integer> windowHeights = new java.util.ArrayList<>();
++            layoutContent(1080, 2630);
++            layoutRootToGlassWindow(root, 1080);
++            windowHeights.add(root.getHeight());
++            StringBuilder failures = new StringBuilder();
++            int checked = 0;
++            for (float d = 0f; d <= 900f; d += 6f) {
++                int laggedHeight = windowHeights.get(Math.max(0, windowHeights.size() - 1 - lag));
++                layoutContent(1080, 2630);
++                layoutRootAtHeight(root, 1080, laggedHeight);
++                mDrawer.updateToolbarPull(d);
++                layoutRootAtHeight(root, 1080, laggedHeight);
++                android.app.Dialog glass = mDrawer.glassWindowForTesting();
++                int placed = glass.getWindow().getAttributes().height;
++                windowHeights.add(placed > 1 ? placed : laggedHeight);
++                float progress = mDrawer.progressForTesting();
++                if (progress > 0.45f) break;
++                View cover = findTag(root, "sheet_bottom_bar_cover");
++                if (cover == null || cover.getVisibility() != View.VISIBLE || placed <= 1) {
++                    continue;
++                }
++                checked++;
++                int coverBottom =
++                        cover.getTop() + Math.round(cover.getTranslationY()) + cover.getHeight();
++                if (coverBottom < placed) {
++                    failures.append("lag=").append(lag)
++                            .append(" d=").append(d)
++                            .append(" p=").append(progress)
++                            .append(" rootH=").append(root.getHeight())
++                            .append(" coverBottom=").append(coverBottom)
++                            .append(" windowH=").append(placed)
++                            .append('\n');
++                }
++            }
++            assertTrue("cover checked on " + checked + " samples", checked > 10);
 +            assertTrue(failures.toString(), failures.length() == 0);
 +        } finally {
 +            closeGlassBottomPull();
@@ -2122,7 +2212,7 @@ index 3678dd8ea0..c954f828fa 100755
      private void layoutRoot(View root, int height) {
          root.measure(
                  View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
-@@ -7224,23 +8588,29 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7224,23 +8645,29 @@ public class BareVerticalTabsDrawerUnitTest {
              View panel = (View) findTag("sheet_actions").getParent();
              assertEquals(root, pill.getParent());
              assertEquals(View.VISIBLE, pill.getVisibility());
@@ -2164,7 +2254,7 @@ index 3678dd8ea0..c954f828fa 100755
  
              int prevPanelTop = Integer.MAX_VALUE;
              for (float p : new float[] {0.08f, 0.16f, 0.25f, 0.35f}) {
-@@ -7251,23 +8621,18 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7251,23 +8678,18 @@ public class BareVerticalTabsDrawerUnitTest {
                  int[] panelAt = new int[2];
                  pill.getLocationOnScreen(pillAt);
                  panel.getLocationOnScreen(panelAt);
@@ -2197,7 +2287,7 @@ index 3678dd8ea0..c954f828fa 100755
                  assertTrue(
                          "p=" + p + " panelTop=" + panelAt[1] + " prev=" + prevPanelTop,
                          panelAt[1] < prevPanelTop);
-@@ -7276,7 +8641,10 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7276,7 +8698,10 @@ public class BareVerticalTabsDrawerUnitTest {
              // Once the layout pass catches up, translationY returns to 0 and layout top matches.
              layoutOverlay(root, px(400), px(800));
              assertEquals(0f, panel.getTranslationY(), 0.001f);
@@ -2209,7 +2299,7 @@ index 3678dd8ea0..c954f828fa 100755
              // Settling at half leaves the panel with zero translationY.
              mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
              layoutOverlay(root, px(400), px(800));
-@@ -7490,6 +8858,7 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7490,6 +8915,7 @@ public class BareVerticalTabsDrawerUnitTest {
          assertSettledGridCardsFullSize(list, "full");
      }
  
