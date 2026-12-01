@@ -1,40 +1,46 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 17:00:00 +0000
-Subject: [PATCH] Bare: sheet open tracks the finger 1:1 and keeps the glass
- window bottom continuous (WIP)
+Subject: [PATCH] Bare: sheet open tracks the finger 1:1 through the whole pull
+ and keeps the glass window bottom continuous
 
-Work in progress on the bottom tab sheet opening pull. The sheet top now follows the finger measured in screen space, the glass window bottom ramps down continuously instead of snapping once the button row is gone, and the panel top no longer sags while that window bottom falls. Not final: between 45% and half the panel gives its finger offset back, which moves the sheet backwards on the way to the settled half position.
+The bottom tab sheet top now follows the finger measured in screen space, one pixel per pixel, from the first frame to full, with no backward motion at any point of the pull or on the way back. The glass window bottom ramps down continuously instead of snapping once the button row is gone, and the panel top no longer sags while that window bottom falls. Below half, finger travel maps to progress at 1 / (range - stack / half) per pixel and the panel gives the bar's stack back linearly as progress goes from 0 to half, so the top is the start top minus the finger travel. Above half the map is 1 / range with no shift. Half and full settle where they did, and the close path, flick, back and the snap rules are unchanged.
 ---
- .../browser/bare/BareVerticalTabsDrawer.java       |  270 ++++-
- .../bare/BareVerticalTabsDrawerUnitTest.java       | 1041 +++++++++++++++++++-
+ .../browser/bare/BareVerticalTabsDrawer.java       |  345 ++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java       | 1355 +++++++++++++++++++-
  .../chrome/browser/ui/bottombar/BottomBarView.java |   18 +-
  .../ui/bottombar/BottomBarViewUnitTest.java        |  132 +++
- 4 files changed, 1393 insertions(+), 68 deletions(-)
+ 4 files changed, 1780 insertions(+), 70 deletions(-)
 
 diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-index b3e3d23a2a..1d8a5b7624 100755
+index b3e3d23a2a..ad58b3911d 100755
 --- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-@@ -683,6 +683,17 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -683,6 +683,23 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              };
      private int mTopInset;
      private int mBottomInset;
 +    /** Full nav inset for the opening ramp. A partial window overlap must not replace it. */
 +    private int mOpeningNavInset;
-+    /** Opening pull that holds the panel top to the finger until half. */
++    /** Opening pull that holds the panel top to the finger, until it settles at half or more. */
 +    private boolean mOpeningAnchorActive;
-+    /** Overlay bottom plus lift at the first frame the root matched the glass window. -1 unset. */
++    /**
++     * The bar's distance above the screen bottom when the pull began: overlay bottom plus
++     * lift. Latched by the first updateToolbarPull, or by the first frame the root matched
++     * the glass window. -1 unset.
++     */
 +    private int mOpeningAnchorBase = -1;
 +    private int mOpeningPanelSlip;
 +    /** sheetRangeHeight used by the last updateToolbarPull. 0 until then. */
 +    private int mOpeningFingerRange;
++    /** Stack the last updateToolbarPull mapped the finger with. */
++    private int mOpeningFingerStack;
 +    private float mOpeningFingerPx;
 +    private float mOpeningFingerStart;
      private int mPanelWidth;
      /** 1 when the panel comes from the left edge, -1 from the right. */
      private int mSide = 1;
-@@ -804,6 +815,21 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -804,6 +821,21 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          return mProgress;
      }
  
@@ -56,7 +62,7 @@ index b3e3d23a2a..1d8a5b7624 100755
      @ColorInt
      int sheetSurfaceColorForTesting() {
          return sheetSurfaceColor();
-@@ -817,6 +843,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -817,6 +849,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          mBottomInset = insetPx;
      }
  
@@ -67,7 +73,7 @@ index b3e3d23a2a..1d8a5b7624 100755
      void finishAnimationForTesting() {
          endAnimatorsForTesting();
          flushCloseHandoffForTesting();
-@@ -1038,6 +1068,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1038,6 +1074,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              mCloseBarStartGone = 0f;
          }
          mOpen = false;
@@ -75,7 +81,7 @@ index b3e3d23a2a..1d8a5b7624 100755
          mMorphClosing = true;
          watchFocus(false);
          watchDialogLayout(false);
-@@ -1269,6 +1300,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1269,6 +1306,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          }
          sSuppressAddressBarTabSwipe = false;
          mOpen = false;
@@ -87,7 +93,7 @@ index b3e3d23a2a..1d8a5b7624 100755
          cancelHandoffFade();
          mCloseReveal = false;
          disarmMorphGuard();
-@@ -1531,6 +1567,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1531,6 +1573,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          mHandlingDismiss = true;
          try {
              mOpen = false;
@@ -99,7 +105,7 @@ index b3e3d23a2a..1d8a5b7624 100755
              mProgress = 0f;
              cancelSettle();
              watchFocus(false);
-@@ -2687,9 +2728,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -2687,9 +2734,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                          // window stepped up by the nav inset. Follow the row back
                          // down instead: bottom is 0 while the row is fully gone and
                          // grows to the resting inset as it returns.
@@ -115,7 +121,21 @@ index b3e3d23a2a..1d8a5b7624 100755
                          } else if (isCloseButtonBarFadePath()) {
                              bottom = Math.round(slidBottom * (1f - gone));
                          } else {
-@@ -4961,6 +5006,103 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3723,7 +3774,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     /** {@code towardClosed} is px/s toward the closed stop. The result opens the sheet. */
+     private float progressVelocityFromScreen(float towardClosed) {
+         int range = Math.max(1, sheetRangeHeight());
+-        return -towardClosed / (float) range;
++        // Below half a pulled sheet moves range - stack / half pixels per unit of progress.
++        float pixelsPerProgress = range;
++        if (mProgress < BareTabSheetSnap.HALF_RATIO && openingStackMapActive()) {
++            pixelsPerProgress = openingFirstHalfRate(range, openingStackPx(range));
++        }
++        return -towardClosed / pixelsPerProgress;
+     }
+ 
+     private void startSheetSpring(float target, float velocity, @Nullable Runnable onEnd) {
+@@ -4961,6 +5017,158 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
       * While the bottom-bar pill is travelling, the sheet's top edge is that pill.
       * A panel sized only from progress leaves the real bar visible under a second pill.
       */
@@ -143,21 +163,85 @@ index b3e3d23a2a..1d8a5b7624 100755
 +    }
 +
 +    /**
-+     * How far the opening panel shifts up so its top tracks the finger while the glass
-+     * window bottom ramps down through the chrome. The shift is the drop in
-+     * {@code mOverlayBottom + lift} since the pull's first matched frame. It fades out
-+     * from progress 0.45 to half, where the settled sheet sits on the screen bottom.
-+     * A root forced to some other height keeps the last shift, which is 0 until the
-+     * root and the window agree.
++     * True while an opening pull lifts the panel off the bar by the finger. Only the bottom
++     * bar's glass sheet does this: the bar sits {@link #mOpeningAnchorBase} above the screen
++     * bottom at rest, and the settled half sheet sits on the screen bottom.
++     */
++    private boolean openingStackMapActive() {
++        if (!mOpeningAnchorActive || mCloseReveal || mForceBarRect) return false;
++        return mGlass && bottomBarMorph() && !sheetFromTop();
++    }
++
++    /** Overlay bottom plus lift: how far the bar sits above the screen bottom right now. */
++    private int openingAnchorPx() {
++        int lift = isSheetChrome() && !sheetFromTop() ? Math.max(0, mSheetBottomLift) : 0;
++        return Math.max(0, mOverlayBottom) + lift;
++    }
++
++    /**
++     * The stack the finger map uses, 0 when it does not apply. Capped so the first half keeps
++     * a finger gain above a fifth of the range on a very short window.
++     */
++    private int openingStackPx(int range) {
++        if (!openingStackMapActive()) return 0;
++        int stack = mOpeningAnchorBase >= 0 ? mOpeningAnchorBase : openingAnchorPx();
++        return Math.min(stack, Math.round(0.8f * BareTabSheetSnap.HALF_RATIO * range));
++    }
++
++    /**
++     * Finger pixels per unit of progress below half. The panel top is {@code stack} lower at
++     * progress 0 than a settled sheet would put it, and gives that back linearly up to half,
++     * so each pixel of finger moves the top one pixel.
++     */
++    private static float openingFirstHalfRate(int range, int stack) {
++        return Math.max(1f, range - stack / BareTabSheetSnap.HALF_RATIO);
++    }
++
++    /** Finger travel from hidden that puts the opening sheet at {@code progress}. */
++    private static float openingTravelForProgress(float progress, int range, int stack) {
++        float half = BareTabSheetSnap.HALF_RATIO;
++        float rate = openingFirstHalfRate(range, stack);
++        float p = Math.max(0f, Math.min(1f, progress));
++        return p <= half ? p * rate : half * rate + (p - half) * range;
++    }
++
++    /** Inverse of {@link #openingTravelForProgress}, clamped to 0..1. */
++    private static float openingProgressForTravel(float travel, int range, int stack) {
++        float half = BareTabSheetSnap.HALF_RATIO;
++        float rate = openingFirstHalfRate(range, stack);
++        float halfTravel = half * rate;
++        float p = travel <= halfTravel ? travel / rate : half + (travel - halfTravel) / range;
++        return Math.max(0f, Math.min(1f, p));
++    }
++
++    /** Progress the last finger sample gave, from the range and stack it was taken with. */
++    private float openingFingerProgress() {
++        int range = Math.max(1, mOpeningFingerRange);
++        float travel =
++                openingTravelForProgress(mOpeningFingerStart, range, mOpeningFingerStack)
++                        + mOpeningFingerPx;
++        return openingProgressForTravel(travel, range, mOpeningFingerStack);
++    }
++
++    /**
++     * How far the opening panel shifts up so its top tracks the finger. While the glass window
++     * bottom ramps down through the chrome the window drops by {@code anchor}; the panel also
++     * gives back the bar's {@code stack} as progress goes from 0 to half, so the slip is
++     * {@code stack * (1 - progress / half) - anchor}. At half it is 0, where the settled
++     * sheet sits on the screen bottom, and nothing is handed back after that. The pull keeps
++     * this until it is let go at half or more. A root forced to some other height keeps the
++     * last shift, which is 0 until the root and the window agree.
 +     */
 +    private int openingPanelSlipPx() {
 +        if (!mOpeningAnchorActive || mCloseReveal || mForceBarRect) return 0;
 +        if (!mGlass || !bottomBarMorph() || sheetFromTop()) return 0;
 +        if (mProgress >= BareTabSheetSnap.HALF_RATIO) {
-+            mOpeningAnchorActive = false;
-+            mOpeningAnchorBase = -1;
 +            mOpeningPanelSlip = 0;
-+            mOpeningFingerRange = 0;
++            if (!mToolbarPulling) {
++                mOpeningAnchorActive = false;
++                mOpeningAnchorBase = -1;
++                mOpeningFingerRange = 0;
++            }
 +            return 0;
 +        }
 +        FrameLayout root = mRoot;
@@ -167,40 +251,31 @@ index b3e3d23a2a..1d8a5b7624 100755
 +        if (root == null || root.getHeight() <= 0 || contentH <= 0) return mOpeningPanelSlip;
 +        int windowH = Math.max(1, contentH - mOverlayTop - Math.max(0, mOverlayBottom));
 +        if (Math.abs(root.getHeight() - windowH) > 2) return mOpeningPanelSlip;
-+        int lift = isSheetChrome() && !sheetFromTop() ? Math.max(0, mSheetBottomLift) : 0;
-+        int anchor = Math.max(0, mOverlayBottom) + lift;
++        int anchor = openingAnchorPx();
 +        if (mOpeningAnchorBase < 0) mOpeningAnchorBase = anchor;
-+        int slip = mOpeningAnchorBase - anchor;
++        int range = mOpeningFingerRange > 0 ? mOpeningFingerRange : sheetRangeHeight();
++        float handBack = 1f - mProgress / BareTabSheetSnap.HALF_RATIO;
++        int slip = Math.round(openingStackPx(range) * handBack) - anchor;
 +        if (slip < 0) slip = 0;
-+        float fadeStart = 0.45f;
-+        float fadeEnd = BareTabSheetSnap.HALF_RATIO;
-+        if (mProgress > fadeStart) {
-+            slip = Math.round(slip * (fadeEnd - mProgress) / (fadeEnd - fadeStart));
-+        }
 +        mOpeningPanelSlip = slip;
 +        return slip;
 +    }
 +
 +    /**
-+     * Opening height. A finger pull keeps {@code openingPx} when this pass has already
-+     * resized the root, so progress was divided by the previous range.
++     * Opening height. A finger pull keeps the range its last sample was mapped with when this
++     * pass has already resized the root, so progress was divided by the previous range.
 +     */
 +    private int openingPanelHeightPx(int rootH) {
-+        int live = Math.max(1, Math.round(mProgress * openingSheetRange(rootH)));
++        return openingHeightPx(openingSheetRange(rootH));
++    }
++
++    private int openingHeightPx(int liveRange) {
++        int live = Math.max(1, Math.round(mProgress * liveRange));
 +        if (mOpeningFingerRange <= 0 || !mOpeningAnchorActive || !mGlass) return live;
 +        if (mCloseReveal || mForceBarRect || sheetFromTop() || !bottomBarMorph()) return live;
 +        if (openingGlassLagHoldsSheet() || mProgress >= BareTabSheetSnap.HALF_RATIO) return live;
-+        float implied =
-+                Math.max(
-+                        0f,
-+                        Math.min(
-+                                1f,
-+                                mOpeningFingerStart
-+                                        + mOpeningFingerPx / (float) mOpeningFingerRange));
-+        if (Math.abs(mProgress - implied) > 0.0008f) return live;
-+        int range = Math.max(1, openingSheetRange(rootH));
-+        float tracked = mOpeningFingerStart + mOpeningFingerPx / (float) range;
-+        int trackedH = Math.max(1, Math.round(tracked * range));
++        if (Math.abs(mProgress - openingFingerProgress()) > 0.0008f) return live;
++        int trackedH = Math.max(1, Math.round(mProgress * mOpeningFingerRange));
 +        // Only the one-frame root resize (tens of px). A real window change stays live,
 +        // or the release spring snaps when progress leaves the finger sample.
 +        if (Math.abs(trackedH - live) > 24) return live;
@@ -219,7 +294,7 @@ index b3e3d23a2a..1d8a5b7624 100755
      private boolean pinPanelTopToTravellingPill(Panel panel) {
          if (!bottomBarMorph() || mProgress <= 0.001f) return false;
          // Settled full open keeps the 8dp gap from layoutSheetPanel. The morph's first
-@@ -4972,14 +5114,25 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -4972,14 +5180,25 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          if (pill.getParent() != root || pill.getVisibility() != View.VISIBLE || !mMorphActive) {
              return false;
          }
@@ -252,7 +327,16 @@ index b3e3d23a2a..1d8a5b7624 100755
          if (height < 1) return false;
          int rootW = root.getWidth();
          int width =
-@@ -5082,7 +5235,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5072,7 +5291,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     }
+ 
+     private void layoutSheetPanel(Panel panel) {
+-        int height = Math.max(1, Math.round(mProgress * sheetRangeHeight()));
++        int height = openingHeightPx(sheetRangeHeight());
+         int gravity = (sheetFromTop() ? Gravity.TOP : Gravity.BOTTOM) | Gravity.CENTER_HORIZONTAL;
+         FrameLayout root = mRoot;
+         int width =
+@@ -5082,7 +5301,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                                  : mActivity.getResources().getDisplayMetrics().widthPixels);
          FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
          int lift =
@@ -263,7 +347,7 @@ index b3e3d23a2a..1d8a5b7624 100755
          if (params.width != width
                  || params.height != height
                  || params.gravity != gravity
-@@ -5487,7 +5642,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5487,7 +5708,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              // showing again does not watch it twice.
              releaseObservers();
              show(/* animate= */ false);
@@ -275,19 +359,24 @@ index b3e3d23a2a..1d8a5b7624 100755
          mSheetDragStartProgress = mProgress;
      }
  
-@@ -5495,7 +5654,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5495,7 +5720,15 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
      public void updateToolbarPull(float openingPx) {
          if (!mOpen) return;
          cancelSettle();
 -        applyProgress(mSheetDragStartProgress + openingPx / sheetRangeHeight());
++        int range = sheetRangeHeight();
++        if (mOpeningAnchorBase < 0 && openingStackMapActive() && openingAnchorPx() > 0) {
++            mOpeningAnchorBase = openingAnchorPx();
++        }
 +        mOpeningFingerStart = mSheetDragStartProgress;
 +        mOpeningFingerPx = openingPx;
-+        mOpeningFingerRange = sheetRangeHeight();
-+        applyProgress(mOpeningFingerStart + openingPx / (float) mOpeningFingerRange);
++        mOpeningFingerRange = range;
++        mOpeningFingerStack = openingStackPx(range);
++        applyProgress(openingFingerProgress());
      }
  
      @Override
-@@ -7336,31 +7498,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7336,31 +7569,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
      }
  
      /**
@@ -323,7 +412,7 @@ index b3e3d23a2a..1d8a5b7624 100755
      }
  
      /**
-@@ -7466,7 +7608,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7466,7 +7679,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          applyBottomSheetFamilyColors();
          // Below half the list can overlap the handle row, so the pill rides the sheet top on
          // the root, above the cards, and is parked in the handle row only from half up.
@@ -332,7 +421,7 @@ index b3e3d23a2a..1d8a5b7624 100755
              settlePillIconsInFlow();
              clearMorphFloats();
              parkPillInHandleRow(pill, width, height);
-@@ -7493,6 +7635,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7493,6 +7706,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              float endTop = halfTop + pad;
              float top =
                      lerp(startTop + startH / 2f, endTop + endH / 2f, eased) - height / 2f;
@@ -347,7 +436,7 @@ index b3e3d23a2a..1d8a5b7624 100755
              boolean live = mHandoffLive && (mForceBarRect || mCloseReveal);
              if (live) {
                  // No flow icon or text margin: the copies hold the icons, and the url text
-@@ -7742,6 +7892,54 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7742,6 +7963,54 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
  
      /** Fades the real address bar so its URL and side buttons are not left under the pill. */
  
@@ -403,7 +492,7 @@ index b3e3d23a2a..1d8a5b7624 100755
      private static float openButtonBarGone(float progress) {
          float shrink = Math.min(1f, Math.max(0f, progress) / BareTabSheetSnap.HALF_RATIO);
 diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-index 3678dd8ea0..27a8e45d79 100755
+index 3678dd8ea0..f029a42950 100755
 --- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 +++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 @@ -1254,7 +1254,11 @@ public class BareVerticalTabsDrawerUnitTest {
@@ -427,7 +516,7 @@ index 3678dd8ea0..27a8e45d79 100755
      private TextView barWithInsetText() {
          TextView bar = new TextView(mActivity);
          bar.setId(org.chromium.chrome.R.id.location_bar);
-@@ -6805,6 +6810,981 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -6805,6 +6810,1295 @@ public class BareVerticalTabsDrawerUnitTest {
          }
      }
  
@@ -641,6 +730,320 @@ index 3678dd8ea0..27a8e45d79 100755
 +        } finally {
 +            closeGlassBottomPull();
 +        }
++    }
++
++    /**
++     * The panel top may never move back while the finger keeps going: not between 45% and
++     * half, where the sheet used to give its offset back, and not past half either. The same
++     * holds in reverse. One or two pixels of rounding are allowed.
++     */
++    @Test
++    public void testOpeningPullPanelTopNeverMovesBackAcrossTheWholePull() {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = sweepWholePull(root, 5f);
++            assertTrue("never reached full, p=" + trace.maxProgress, trace.maxProgress >= 0.9995f);
++            assertTrue("never crossed 0.40 to 0.55", trace.sawHandBackBand);
++            assertTrue(
++                    "panel top moved back while the finger rose by " + trace.worstRise + "\n"
++                            + trace.failures,
++                    trace.worstRise <= 2);
++            assertTrue(
++                    "panel top moved back while the finger fell by " + trace.worstDrop + "\n"
++                            + trace.failures,
++                    trace.worstDrop <= 2);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /**
++     * Finger travel moves the panel top one pixel per pixel through the whole opening, both
++     * halves: a slow pull up to full and back down.
++     */
++    @Test
++    public void testOpeningPullPanelTopTracksFingerTravelAcrossTheWholePull() {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = sweepWholePull(root, 4f);
++            assertTrue("never reached full, p=" + trace.maxProgress, trace.maxProgress >= 0.9995f);
++            assertTrue(
++                    "slow sweep missed the finger by " + trace.worstMiss + "\n" + trace.failures,
++                    trace.worstMiss <= 4);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /** The same one-to-one travel when the finger turns around near 30%, 48% and 70%. */
++    @Test
++    public void testOpeningPullPanelTopTracksFingerTravelThroughReversals() {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = new PullTrace();
++            notePull(root, trace, 0f, true);
++            walkFingerUntilProgress(root, trace, 0.30f, true, 8f);
++            walkFingerUntilProgress(root, trace, 0.20f, false, 8f);
++            walkFingerUntilProgress(root, trace, 0.48f, true, 8f);
++            walkFingerUntilProgress(root, trace, 0.40f, false, 8f);
++            walkFingerUntilProgress(root, trace, 0.70f, true, 8f);
++            walkFingerUntilProgress(root, trace, 0.60f, false, 8f);
++            walkFingerUntilProgress(root, trace, 0.9995f, true, 8f);
++            assertTrue("never reached full, p=" + trace.maxProgress, trace.maxProgress >= 0.9995f);
++            assertTrue(
++                    "reversing pull missed the finger by " + trace.worstMiss + "\n"
++                            + trace.failures,
++                    trace.worstMiss <= 4);
++            assertTrue(
++                    "reversing pull moved the top back " + trace.worstRise + " / "
++                            + trace.worstDrop + "\n" + trace.failures,
++                    trace.worstRise <= 2 && trace.worstDrop <= 2);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /**
++     * No single finger step may move the panel top by more than the step plus two pixels, in
++     * either direction. A fade that hands the finger offset back moves it by hundreds.
++     */
++    @Test
++    public void testOpeningPullPanelTopStepNeverOutrunsTheFinger() {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = sweepWholePull(root, 5f);
++            assertTrue("never reached full, p=" + trace.maxProgress, trace.maxProgress >= 0.9995f);
++            assertTrue(
++                    "one step moved the panel top "
++                            + trace.worstOvershoot
++                            + " px more than the finger\n"
++                            + trace.failures,
++                    trace.worstOvershoot <= 2);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /**
++     * Letting go with the sheet already on the half line leaves it there. The old hand-back
++     * took the pull to 45% of the range first, hundreds of pixels above half, and dropped it
++     * onto the line from there.
++     */
++    @Test
++    public void testReleasingOnTheHalfLineLeavesTheSheetWhereItIs() {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = new PullTrace();
++            notePull(root, trace, 0f, true);
++            int guard = 0;
++            while (panelTopOnGlassScreen(root) > halfLineOnGlassScreen(root) && guard++ < 2000) {
++                notePull(root, trace, trace.d + 2f, true);
++            }
++            int halfLine = halfLineOnGlassScreen(root);
++            assertTrue("never reached the half line", panelTopOnGlassScreen(root) <= halfLine);
++            int farthest = Math.abs(panelTopOnGlassScreen(root) - halfLine);
++            mDrawer.endToolbarPull(0f);
++            guard = 0;
++            while (mDrawer.sheetSpringRunningForTesting() && guard++ < 3000) {
++                mDrawer.stepSheetSpringForTesting(0.004f);
++                layoutContent(1080, 2630);
++                layoutRootToGlassWindow(root, 1080);
++                farthest =
++                        Math.max(
++                                farthest,
++                                Math.abs(panelTopOnGlassScreen(root) - halfLineOnGlassScreen(root)));
++            }
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++            layoutContent(1080, 2630);
++            layoutRootToGlassWindow(root, 1080);
++            assertEquals(BareTabSheetSnap.HALF_RATIO, mDrawer.progressForTesting(), 0.002f);
++            assertTrue(
++                    "sheet strayed " + farthest + " px from the half line while settling",
++                    farthest <= 8);
++            assertSettledSheetTop(root, BareTabSheetSnap.HALF_RATIO);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    @Test
++    public void testReleaseFromJustUnderHalfSettlesOnTheHalfPosition() {
++        assertReleaseSettlesAt(0.45f, BareTabSheetSnap.HALF_RATIO);
++    }
++
++    @Test
++    public void testReleaseFromJustOverHalfSettlesOnTheHalfPosition() {
++        assertReleaseSettlesAt(0.55f, BareTabSheetSnap.HALF_RATIO);
++    }
++
++    @Test
++    public void testReleaseFromNearFullSettlesOnTheFullPosition() {
++        assertReleaseSettlesAt(0.90f, 1f);
++    }
++
++    @Test
++    public void testReleasingAtFullKeepsTheFullPosition() {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = new PullTrace();
++            notePull(root, trace, 0f, true);
++            walkFingerUntilProgress(root, trace, 0.9995f, true, 4f);
++            assertSettledSheetTop(root, 1f);
++            mDrawer.endToolbarPull(0f);
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++            layoutContent(1080, 2630);
++            layoutRootToGlassWindow(root, 1080);
++            assertEquals(1f, mDrawer.progressForTesting(), 0.001f);
++            assertSettledSheetTop(root, 1f);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /** Pull to {@code releaseProgress}, let go without speed, and let the settle finish. */
++    private void assertReleaseSettlesAt(float releaseProgress, float settledProgress) {
++        View root = openGlassBottomPull();
++        try {
++            PullTrace trace = new PullTrace();
++            notePull(root, trace, 0f, true);
++            walkFingerUntilProgress(root, trace, releaseProgress, true, 2f);
++            assertEquals(releaseProgress, mDrawer.progressForTesting(), 0.01f);
++            mDrawer.endToolbarPull(0f);
++            int guard = 0;
++            while (mDrawer.sheetSpringRunningForTesting() && guard++ < 3000) {
++                mDrawer.stepSheetSpringForTesting(0.004f);
++                layoutContent(1080, 2630);
++                layoutRootToGlassWindow(root, 1080);
++            }
++            mDrawer.finishAnimationForTesting();
++            ShadowLooper.idleMainLooper();
++            layoutContent(1080, 2630);
++            layoutRootToGlassWindow(root, 1080);
++            assertEquals(settledProgress, mDrawer.progressForTesting(), 0.001f);
++            assertSettledSheetTop(root, settledProgress);
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    /**
++     * The panel sits on the bottom seam with its height from progress: no lift, no slip. The
++     * same numbers come out of a plain progress frame, which never saw a finger.
++     */
++    private void assertSettledSheetTop(View root, float progress) {
++        View actions = findTag(root, "sheet_actions");
++        if (actions == null) actions = findTag("sheet_actions");
++        View panel = (View) actions.getParent();
++        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
++        int range = mDrawer.sheetRangeHeightForTesting();
++        int expectedHeight = Math.round(progress * range);
++        int top = panelTopOnGlassScreen(root);
++        int windowTop = top - panel.getTop() - Math.round(panel.getTranslationY());
++        int expectedTop = windowTop + root.getHeight() - px(12) - expectedHeight;
++        String state =
++                " p=" + mDrawer.progressForTesting()
++                        + " lpH=" + params.height
++                        + " bottomMargin=" + params.bottomMargin
++                        + " top=" + top
++                        + " expectedTop=" + expectedTop;
++        assertEquals("margin" + state, px(12), params.bottomMargin);
++        assertEquals("height" + state, expectedHeight, params.height, 1);
++        assertEquals("top" + state, expectedTop, top, 2);
++    }
++
++    /** Where the top of a settled half sheet is on screen, from the current window. */
++    private int halfLineOnGlassScreen(View root) {
++        View actions = findTag(root, "sheet_actions");
++        if (actions == null) actions = findTag("sheet_actions");
++        View panel = (View) actions.getParent();
++        int windowTop =
++                panelTopOnGlassScreen(root) - panel.getTop() - Math.round(panel.getTranslationY());
++        int range = mDrawer.sheetRangeHeightForTesting();
++        return windowTop
++                + root.getHeight()
++                - px(12)
++                - Math.round(BareTabSheetSnap.HALF_RATIO * range);
++    }
++
++    /** What a walk of the finger up and down saw of the panel top. */
++    private static final class PullTrace {
++        float d;
++        float prevD;
++        int start = Integer.MIN_VALUE;
++        int prevTop = Integer.MIN_VALUE;
++        float maxProgress;
++        boolean sawHandBackBand;
++        int worstMiss;
++        /** Largest move of the top away from the finger while the finger rose. */
++        int worstRise;
++        /** Largest move of the top away from the finger while the finger fell. */
++        int worstDrop;
++        /** Largest single-step top change beyond the finger's own step. */
++        int worstOvershoot;
++        final StringBuilder failures = new StringBuilder();
++        int failureLines;
++
++        void fail(String line) {
++            if (failureLines++ < 6) failures.append(line).append('\n');
++        }
++    }
++
++    /** Drives the finger to {@code d} and records where the panel top went. */
++    private void notePull(View root, PullTrace trace, float d, boolean rising) {
++        driveFingerPull(root, 1080, 2630, 122, d);
++        float progress = mDrawer.progressForTesting();
++        int top = panelTopOnGlassScreen(root);
++        if (trace.start == Integer.MIN_VALUE) trace.start = top;
++        if (progress >= 0.40f && progress <= 0.55f) trace.sawHandBackBand = true;
++        trace.maxProgress = Math.max(trace.maxProgress, progress);
++        String at = (rising ? "up" : "down") + " d=" + d + " p=" + progress + " top=" + top;
++        System.out.println("FIX9aD " + at);
++        if (progress < 0.9995f) {
++            int miss = Math.abs(top - Math.round(trace.start - d));
++            if (miss > trace.worstMiss) trace.worstMiss = miss;
++            if (miss > 4) trace.fail("miss " + miss + " " + at);
++        }
++        if (trace.prevTop != Integer.MIN_VALUE) {
++            int change = top - trace.prevTop;
++            int finger = Math.round(Math.abs(d - trace.prevD));
++            if (rising && change > trace.worstRise) trace.worstRise = change;
++            if (!rising && -change > trace.worstDrop) trace.worstDrop = -change;
++            int overshoot = Math.abs(change) - finger;
++            if (overshoot > trace.worstOvershoot) trace.worstOvershoot = overshoot;
++            if (overshoot > 2) trace.fail("step " + change + " for finger " + finger + " " + at);
++            if (rising && change > 2) trace.fail("moved back " + change + " " + at);
++            if (!rising && change < -2) trace.fail("moved back " + change + " " + at);
++        }
++        trace.prevTop = top;
++        trace.prevD = d;
++        trace.d = d;
++    }
++
++    /** Moves the finger in {@code step} pixel steps until progress crosses {@code progress}. */
++    private void walkFingerUntilProgress(
++            View root, PullTrace trace, float progress, boolean rising, float step) {
++        for (int guard = 0; guard < 4000; guard++) {
++            float now = mDrawer.progressForTesting();
++            if (rising ? now >= progress : now <= progress) return;
++            float next = rising ? trace.d + step : Math.max(0f, trace.d - step);
++            if (next == trace.d) return;
++            notePull(root, trace, next, rising);
++        }
++    }
++
++    /** Up to full, a little more finger past it, then all the way back down. */
++    private PullTrace sweepWholePull(View root, float step) {
++        PullTrace trace = new PullTrace();
++        notePull(root, trace, 0f, true);
++        walkFingerUntilProgress(root, trace, 0.9995f, true, step);
++        notePull(root, trace, trace.d + step, true);
++        notePull(root, trace, trace.d + step, true);
++        while (trace.d > 0f) {
++            notePull(root, trace, Math.max(0f, trace.d - step), false);
++        }
++        return trace;
 +    }
 +
 +    /** Phone-sized bottom chrome, glass on, one opening pull. */
@@ -1409,7 +1812,7 @@ index 3678dd8ea0..27a8e45d79 100755
      private void layoutRoot(View root, int height) {
          root.measure(
                  View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
-@@ -7224,23 +8204,29 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7224,23 +8518,29 @@ public class BareVerticalTabsDrawerUnitTest {
              View panel = (View) findTag("sheet_actions").getParent();
              assertEquals(root, pill.getParent());
              assertEquals(View.VISIBLE, pill.getVisibility());
@@ -1451,7 +1854,7 @@ index 3678dd8ea0..27a8e45d79 100755
  
              int prevPanelTop = Integer.MAX_VALUE;
              for (float p : new float[] {0.08f, 0.16f, 0.25f, 0.35f}) {
-@@ -7251,23 +8237,18 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7251,23 +8551,18 @@ public class BareVerticalTabsDrawerUnitTest {
                  int[] panelAt = new int[2];
                  pill.getLocationOnScreen(pillAt);
                  panel.getLocationOnScreen(panelAt);
@@ -1484,7 +1887,7 @@ index 3678dd8ea0..27a8e45d79 100755
                  assertTrue(
                          "p=" + p + " panelTop=" + panelAt[1] + " prev=" + prevPanelTop,
                          panelAt[1] < prevPanelTop);
-@@ -7276,7 +8257,10 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7276,7 +8571,10 @@ public class BareVerticalTabsDrawerUnitTest {
              // Once the layout pass catches up, translationY returns to 0 and layout top matches.
              layoutOverlay(root, px(400), px(800));
              assertEquals(0f, panel.getTranslationY(), 0.001f);
@@ -1496,7 +1899,7 @@ index 3678dd8ea0..27a8e45d79 100755
              // Settling at half leaves the panel with zero translationY.
              mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
              layoutOverlay(root, px(400), px(800));
-@@ -7490,6 +8474,7 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7490,6 +8788,7 @@ public class BareVerticalTabsDrawerUnitTest {
          assertSettledGridCardsFullSize(list, "full");
      }
  
