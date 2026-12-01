@@ -6,14 +6,14 @@ Subject: [PATCH] Bare: sheet open tracks the finger 1:1 through the whole pull
 
 The bottom tab sheet top now follows the finger measured in screen space, one pixel per pixel, from the first frame to full, with no backward motion at any point of the pull or on the way back. The glass window bottom ramps down continuously instead of snapping once the button row is gone, and the panel top no longer sags while that window bottom falls. Below half, finger travel maps to progress at 1 / (range - stack / half) per pixel and the panel gives the bar's stack back linearly as progress goes from 0 to half, so the top is the start top minus the finger travel. Above half the map is 1 / range with no shift. The map and the panel height share one settled range, so a finger position gives one progress while the window bottom ramps and the window agrees with the shift on every frame. Half and full settle where they did, and the close path, flick, back and the snap rules are unchanged. A bottom inset the sheet window reports for itself is bounded, since a short window reports the screen below it. A size follow that flips between the same two heights at one progress ends after a few turns instead of relaying out every frame.
 ---
- .../browser/bare/BareVerticalTabsDrawer.java       |  561 +++++++-
- .../bare/BareVerticalTabsDrawerUnitTest.java       | 1482 ++++++++++++++++++++
+ .../browser/bare/BareVerticalTabsDrawer.java       |  598 +++++++-
+ .../bare/BareVerticalTabsDrawerUnitTest.java       | 1536 ++++++++++++++++++++
  .../chrome/browser/ui/bottombar/BottomBarView.java |   18 
  .../ui/bottombar/BottomBarViewUnitTest.java        |  132 ++
- 4 files changed, 2102 insertions(+), 91 deletions(-)
+ 4 files changed, 2193 insertions(+), 91 deletions(-)
 
 diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
-index b3e3d23a2a..c62cf0ea47 100755
+index b3e3d23a2a..f303959564 100755
 --- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 +++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
 @@ -216,6 +216,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
@@ -40,12 +40,13 @@ index b3e3d23a2a..c62cf0ea47 100755
      private final Runnable mCloseHandoffRunnable = this::commitCloseHandoff;
      private final Runnable mGhostCoverTick = this::onGhostCoverTick;
      /** ToolbarManager is hiding the captured toolbar texture for this morph. */
-@@ -683,6 +693,28 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -683,6 +693,29 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              };
      private int mTopInset;
      private int mBottomInset;
 +    /** Full nav inset for the opening ramp. A partial window overlap must not replace it. */
 +    private int mOpeningNavInset;
++    private int mStableNavInset;
 +    /** Opening pull that holds the panel top to the finger, until it settles at half or more. */
 +    private boolean mOpeningAnchorActive;
 +    /**
@@ -69,7 +70,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      private int mPanelWidth;
      /** 1 when the panel comes from the left edge, -1 from the right. */
      private int mSide = 1;
-@@ -804,6 +836,21 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -804,6 +837,21 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          return mProgress;
      }
  
@@ -91,7 +92,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      @ColorInt
      int sheetSurfaceColorForTesting() {
          return sheetSurfaceColor();
-@@ -817,6 +864,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -817,6 +865,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          mBottomInset = insetPx;
      }
  
@@ -102,7 +103,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      void finishAnimationForTesting() {
          endAnimatorsForTesting();
          flushCloseHandoffForTesting();
-@@ -1038,6 +1089,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1038,6 +1090,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              mCloseBarStartGone = 0f;
          }
          mOpen = false;
@@ -110,11 +111,12 @@ index b3e3d23a2a..c62cf0ea47 100755
          mMorphClosing = true;
          watchFocus(false);
          watchDialogLayout(false);
-@@ -1269,6 +1321,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1269,6 +1322,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          }
          sSuppressAddressBarTabSwipe = false;
          mOpen = false;
 +        mOpeningNavInset = 0;
++        mStableNavInset = 0;
 +        mOpeningAnchorActive = false;
 +        mOpeningAnchorBase = -1;
 +        mOpeningMapRange = 0;
@@ -124,11 +126,12 @@ index b3e3d23a2a..c62cf0ea47 100755
          cancelHandoffFade();
          mCloseReveal = false;
          disarmMorphGuard();
-@@ -1531,6 +1590,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1531,6 +1592,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          mHandlingDismiss = true;
          try {
              mOpen = false;
 +            mOpeningNavInset = 0;
++            mStableNavInset = 0;
 +            mOpeningAnchorActive = false;
 +            mOpeningAnchorBase = -1;
 +            mOpeningMapRange = 0;
@@ -138,7 +141,7 @@ index b3e3d23a2a..c62cf0ea47 100755
              mProgress = 0f;
              cancelSettle();
              watchFocus(false);
-@@ -1743,15 +1809,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -1743,15 +1812,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                          // The keyboard resizes this window after the inset pass. The sheet
                          // height follows that new height, or it stays the old full-screen size
                          // and the field ends under the keys.
@@ -156,7 +159,7 @@ index b3e3d23a2a..c62cf0ea47 100755
                          }
                          // Turned on its side at half, the sheet goes full: the window is now
                          // too short for a half stop. Done after this layout pass.
-@@ -2188,8 +2247,16 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -2188,11 +2250,52 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          // This activity draws edge to edge and a parent may already have taken the insets, so the
          // system's own bar sizes are the floor.
          mTopInset = Math.max(bars.top, systemDimension("status_bar_height"));
@@ -170,12 +173,48 @@ index b3e3d23a2a..c62cf0ea47 100755
 +            // never that tall: keep the inset held before, or the system's height.
 +            int cap = Math.max(systemNavigationHeight(), dp(NAV_INSET_MAX_DP));
 +            if (nav > cap) nav = mBottomInset > 0 && mBottomInset <= cap ? mBottomInset : cap;
++            nav = holdNavInsetWhileSheetMoves(nav);
 +        }
 +        mBottomInset = nav > 0 ? nav : systemDimension("navigation_bar_height");
          applyChromeInsets();
      }
  
-@@ -2238,6 +2305,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
++    /**
++     * The sheet window reports how much of the navigation bar it overlaps, so while the window
++     * bottom ramps through that bar the inset read is a function of the window, not of the
++     * device: 1 on the pass after the window is placed at full height, the whole bar on the
++     * pass before it shrinks, the part left after that. The ramp read it back as the bar
++     * height and collapsed to the screen edge for a frame, then bounced to the old bottom.
++     * From the first frame of a pull until the ramp ends, in either direction, the inset held
++     * before the pull is the bar. While a finger or the close is still moving the sheet, a
++     * smaller read than that is the window's own overlap and is ignored too.
++     */
++    private int holdNavInsetWhileSheetMoves(int nav) {
++        float rampEnd = BareTabSheetSnap.HALF_RATIO * TOOLBAR_FADE_SHRINK;
++        boolean moving = mToolbarPulling || mMorphClosing;
++        boolean ramp = (mOpen || mMorphClosing) && mProgress > 0.001f && mProgress < rampEnd;
++        if (mProgress >= BareTabSheetSnap.HALF_RATIO && !moving) {
++            mStableNavInset = 0;
++            return nav;
++        }
++        int held = mStableNavInset;
++        if (held <= 0) {
++            if (!ramp) {
++                if (nav > 0 && mProgress <= 0.001f && !mMorphClosing) mStableNavInset = nav;
++                return nav;
++            }
++            held = mBottomInset > 0 ? mBottomInset : systemNavigationHeight();
++            if (held <= 0) return nav;
++            mStableNavInset = held;
++        }
++        if (ramp) return held;
++        return moving ? Math.max(nav, held) : nav;
++    }
++
+     /**
+      * In the drawer, the header sits below the status bar and the footer above the nav bar. In
+      * the sheet, the root is already inset to clear the toolbar, so only a status-bar inset is
+@@ -2238,6 +2341,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          if (footer != null) footer.setPadding(0, 0, 0, mBottomInset);
      }
  
@@ -190,7 +229,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      private int systemDimension(String name) {
          int id = mActivity.getResources().getIdentifier(name, "dimen", "android");
          return id > 0 ? mActivity.getResources().getDimensionPixelSize(id) : 0;
-@@ -2687,9 +2762,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -2687,9 +2798,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                          // window stepped up by the nav inset. Follow the row back
                          // down instead: bottom is 0 while the row is fully gone and
                          // grows to the resting inset as it returns.
@@ -206,7 +245,7 @@ index b3e3d23a2a..c62cf0ea47 100755
                          } else if (isCloseButtonBarFadePath()) {
                              bottom = Math.round(slidBottom * (1f - gone));
                          } else {
-@@ -3722,8 +3801,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -3722,8 +3837,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
  
      /** {@code towardClosed} is px/s toward the closed stop. The result opens the sheet. */
      private float progressVelocityFromScreen(float towardClosed) {
@@ -222,7 +261,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      }
  
      private void startSheetSpring(float target, float velocity, @Nullable Runnable onEnd) {
-@@ -4961,6 +5045,264 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -4961,6 +5081,264 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
       * While the bottom-bar pill is travelling, the sheet's top edge is that pill.
       * A panel sized only from progress leaves the real bar visible under a second pill.
       */
@@ -487,7 +526,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      private boolean pinPanelTopToTravellingPill(Panel panel) {
          if (!bottomBarMorph() || mProgress <= 0.001f) return false;
          // Settled full open keeps the 8dp gap from layoutSheetPanel. The morph's first
-@@ -4972,14 +5314,25 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -4972,14 +5350,25 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          if (pill.getParent() != root || pill.getVisibility() != View.VISIBLE || !mMorphActive) {
              return false;
          }
@@ -520,7 +559,7 @@ index b3e3d23a2a..c62cf0ea47 100755
          if (height < 1) return false;
          int rootW = root.getWidth();
          int width =
-@@ -5072,7 +5425,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5072,7 +5461,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
      }
  
      private void layoutSheetPanel(Panel panel) {
@@ -529,7 +568,7 @@ index b3e3d23a2a..c62cf0ea47 100755
          int gravity = (sheetFromTop() ? Gravity.TOP : Gravity.BOTTOM) | Gravity.CENTER_HORIZONTAL;
          FrameLayout root = mRoot;
          int width =
-@@ -5082,7 +5435,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5082,7 +5471,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
                                  : mActivity.getResources().getDisplayMetrics().widthPixels);
          FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
          int lift =
@@ -540,9 +579,11 @@ index b3e3d23a2a..c62cf0ea47 100755
          if (params.width != width
                  || params.height != height
                  || params.gravity != gravity
-@@ -5487,7 +5842,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5486,8 +5877,16 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             // A close cut short by this drag never let go of the tab model; let go now, so
              // showing again does not watch it twice.
              releaseObservers();
++            mStableNavInset = 0;
              show(/* animate= */ false);
 -        }
 +            mOpeningAnchorBase = -1;
@@ -556,7 +597,7 @@ index b3e3d23a2a..c62cf0ea47 100755
          mSheetDragStartProgress = mProgress;
      }
  
-@@ -5495,7 +5857,15 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -5495,7 +5894,15 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
      public void updateToolbarPull(float openingPx) {
          if (!mOpen) return;
          cancelSettle();
@@ -573,7 +614,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      }
  
      @Override
-@@ -7336,31 +7706,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7336,31 +7743,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
      }
  
      /**
@@ -609,7 +650,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      }
  
      /**
-@@ -7466,7 +7816,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7466,7 +7853,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          applyBottomSheetFamilyColors();
          // Below half the list can overlap the handle row, so the pill rides the sheet top on
          // the root, above the cards, and is parked in the handle row only from half up.
@@ -618,7 +659,7 @@ index b3e3d23a2a..c62cf0ea47 100755
              settlePillIconsInFlow();
              clearMorphFloats();
              parkPillInHandleRow(pill, width, height);
-@@ -7493,6 +7843,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7493,6 +7880,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              float endTop = halfTop + pad;
              float top =
                      lerp(startTop + startH / 2f, endTop + endH / 2f, eased) - height / 2f;
@@ -633,7 +674,7 @@ index b3e3d23a2a..c62cf0ea47 100755
              boolean live = mHandoffLive && (mForceBarRect || mCloseReveal);
              if (live) {
                  // No flow icon or text margin: the copies hold the icons, and the url text
-@@ -7742,6 +8100,54 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7742,6 +8137,54 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
  
      /** Fades the real address bar so its URL and side buttons are not left under the pill. */
  
@@ -688,7 +729,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      /** Open-path curve: clears the five-button row over the first 35% of opening. */
      private static float openButtonBarGone(float progress) {
          float shrink = Math.min(1f, Math.max(0f, progress) / BareTabSheetSnap.HALF_RATIO);
-@@ -7999,6 +8405,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -7999,6 +8442,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
              coverH += top;
              top = 0;
          }
@@ -696,7 +737,7 @@ index b3e3d23a2a..c62cf0ea47 100755
          float z = dp(20);
          if (cover.getElevation() != z) cover.setElevation(z);
          // The open path used to keep a black spot shadow. It draws under the cover
-@@ -8050,6 +8457,24 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -8050,6 +8494,24 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          tickGhostCover(root);
      }
  
@@ -721,7 +762,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      private boolean isCloseBarHandoffPath() {
          return mMorphClosing || mForceBarRect || mCloseReveal;
      }
-@@ -8904,16 +9329,34 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+@@ -8904,16 +9366,34 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
          layoutOriginPill();
          if (!changed && top == mOverlayTop && bottom == mOverlayBottom) return;
          FrameLayout root = mRoot;
@@ -765,7 +806,7 @@ index b3e3d23a2a..c62cf0ea47 100755
      /**
       * Whether a tab titled {@code title} at {@code url} matches {@code query}: every word of the
 diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
-index 3678dd8ea0..fd0f8898b5 100755
+index 3678dd8ea0..3baa2f2b24 100755
 --- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 +++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
 @@ -1254,7 +1254,11 @@ public class BareVerticalTabsDrawerUnitTest {
@@ -789,7 +830,7 @@ index 3678dd8ea0..fd0f8898b5 100755
      private TextView barWithInsetText() {
          TextView bar = new TextView(mActivity);
          bar.setId(org.chromium.chrome.R.id.location_bar);
-@@ -6805,6 +6810,1422 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -6805,6 +6810,1476 @@ public class BareVerticalTabsDrawerUnitTest {
          }
      }
  
@@ -1294,6 +1335,60 @@ index 3678dd8ea0..fd0f8898b5 100755
 +        } finally {
 +            closeGlassBottomPull();
 +        }
++    }
++
++    /**
++     * The sheet window reports the navigation bar it overlaps, which is 1 on the pass after the
++     * window is placed at full height. That read must not become the bar height: the ramp then
++     * collapsed the window bottom to the screen edge for a frame and bounced back. The window
++     * bottom moves one way, a step at a time, with whatever the window reads under itself.
++     */
++    @Test
++    public void testOpeningRampWindowBottomIsMonotonicWhenTheWindowReadsATinyNavInset() {
++        View root = openGlassBottomPull();
++        try {
++            layoutContent(1080, 2630);
++            layoutRootToGlassWindow(root, 1080);
++            java.util.ArrayList<Integer> bottoms = new java.util.ArrayList<>();
++            StringBuilder trace = new StringBuilder();
++            for (float d = 0f; d <= 900f; d += 6f) {
++                layoutContent(1080, 2630);
++                boolean moving = mDrawer.progressForTesting() > 0.001f;
++                if (moving) feedNavInset(root, 1);
++                mDrawer.updateToolbarPull(d);
++                if (moving) feedNavInset(root, 1);
++                layoutRootToGlassWindow(root, 1080);
++                if (moving) feedNavInset(root, 1);
++                float progress = mDrawer.progressForTesting();
++                if (progress > 0.17f) break;
++                if (progress <= 0.001f) continue;
++                bottoms.add(mDrawer.overlayBottomForTesting());
++                trace.append(mDrawer.overlayBottomForTesting()).append(' ');
++            }
++            assertTrue("ramp samples " + bottoms.size(), bottoms.size() > 10);
++            int total = bottoms.get(1) - bottoms.get(bottoms.size() - 1);
++            int bound = 2 * Math.max(1, total / (bottoms.size() - 2)) + 2;
++            for (int i = 2; i < bottoms.size(); i++) {
++                int step = bottoms.get(i - 1) - bottoms.get(i);
++                assertTrue(
++                        "window bottom rose or jumped at sample " + i + " step=" + step
++                                + " bound=" + bound + " bottoms=" + trace,
++                        step >= 0 && step <= bound);
++            }
++        } finally {
++            closeGlassBottomPull();
++        }
++    }
++
++    private void feedNavInset(View root, int bottom) {
++        android.view.WindowInsets insets =
++                new androidx.core.view.WindowInsetsCompat.Builder()
++                        .setInsets(
++                                androidx.core.view.WindowInsetsCompat.Type.systemBars(),
++                                androidx.core.graphics.Insets.of(0, 0, 0, bottom))
++                        .build()
++                        .toWindowInsets();
++        root.dispatchApplyWindowInsets(insets);
 +    }
 +
 +    private void layoutRootAtHeight(View root, int width, int height) {
@@ -2212,7 +2307,7 @@ index 3678dd8ea0..fd0f8898b5 100755
      private void layoutRoot(View root, int height) {
          root.measure(
                  View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
-@@ -7224,23 +8645,29 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7224,23 +8699,29 @@ public class BareVerticalTabsDrawerUnitTest {
              View panel = (View) findTag("sheet_actions").getParent();
              assertEquals(root, pill.getParent());
              assertEquals(View.VISIBLE, pill.getVisibility());
@@ -2254,7 +2349,7 @@ index 3678dd8ea0..fd0f8898b5 100755
  
              int prevPanelTop = Integer.MAX_VALUE;
              for (float p : new float[] {0.08f, 0.16f, 0.25f, 0.35f}) {
-@@ -7251,23 +8678,18 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7251,23 +8732,18 @@ public class BareVerticalTabsDrawerUnitTest {
                  int[] panelAt = new int[2];
                  pill.getLocationOnScreen(pillAt);
                  panel.getLocationOnScreen(panelAt);
@@ -2287,7 +2382,7 @@ index 3678dd8ea0..fd0f8898b5 100755
                  assertTrue(
                          "p=" + p + " panelTop=" + panelAt[1] + " prev=" + prevPanelTop,
                          panelAt[1] < prevPanelTop);
-@@ -7276,7 +8698,10 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7276,7 +8752,10 @@ public class BareVerticalTabsDrawerUnitTest {
              // Once the layout pass catches up, translationY returns to 0 and layout top matches.
              layoutOverlay(root, px(400), px(800));
              assertEquals(0f, panel.getTranslationY(), 0.001f);
@@ -2299,7 +2394,7 @@ index 3678dd8ea0..fd0f8898b5 100755
              // Settling at half leaves the panel with zero translationY.
              mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
              layoutOverlay(root, px(400), px(800));
-@@ -7490,6 +8915,7 @@ public class BareVerticalTabsDrawerUnitTest {
+@@ -7490,6 +8969,7 @@ public class BareVerticalTabsDrawerUnitTest {
          assertSettledGridCardsFullSize(list, "full");
      }
  
