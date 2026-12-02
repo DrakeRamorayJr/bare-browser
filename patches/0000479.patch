@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:45:00 -0500
+Subject: [PATCH] Bare: keep the settled pill's width and put the icons back in
+ the corners
+
+The centred host was packed against the lock and favicon because the pill's
+width grew by the icon room at both ends and that extra width was taken as
+end padding, so the icons sat next to the text. The pill is once again the
+size it was before that change: the host, plus 20dp for each icon, plus 28dp.
+The text still fills the pill and stays on its centre, with no clip and no
+sideways translation. The lock and favicon are drawn in the start corner they
+had then, over the text, and the trailing icons keep their places at the end.
+---
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+old mode 100644
+new mode 100755
+index 7bdafcb..4a5451a
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -186,10 +186,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private static final float HANDLE_TOUCH_DP = 48f;
+     private static final float PILL_HEIGHT_DP = 32f;
+     private static final float PILL_MIN_WIDTH_DP = 96f;
+-    /** Padding on both sides of the pill, before the room the visible icons take. */
++    /** Padding on both sides of the pill, equal so the text centre is the pill centre. */
+     private static final float PILL_INSET_DP = 10f;
+-    /** Gap between the icons and the text, on the icon side only. */
+-    private static final float PILL_ICON_GAP_DP = 6f;
+     private static final float PILL_MAX_WIDTH_DP = 280f;
+     /** The real bar is gone by this fraction of the shrink, so its text never sits under the pill. */
+     private static final float TOOLBAR_FADE_SHRINK = 0.35f;
+@@ -5931,29 +5929,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         pill.setClipToOutline(true);
+         pill.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+ 
+-        ImageView lock = new ImageView(mActivity);
+-        lock.setTag("sheet_pill_lock");
+-        lock.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+-        lock.setColorFilter(color(0xFFCAC4D0, 0xFF49454F));
+-        lock.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+-        lock.setVisibility(View.GONE);
+-        int lockId =
+-                mActivity.getResources()
+-                        .getIdentifier(
+-                                "omnibox_https_valid_page_info",
+-                                "drawable",
+-                                mActivity.getPackageName());
+-        if (lockId != 0) lock.setImageResource(lockId);
+-        pill.addView(lock, new LinearLayout.LayoutParams(dp(16), dp(16)));
+-
+-        ImageView icon = new ImageView(mActivity);
+-        icon.setTag("sheet_pill_icon");
+-        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+-        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+-        icon.setVisibility(View.GONE);
+-        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(16), dp(16));
+-        iconParams.setMarginStart(dp(4));
+-        pill.addView(icon, iconParams);
++        // The text fills the pill and stays centred. The lock and favicon are drawn in the
++        // start corner, in the same places they had before the text was centred, and do not
++        // take width from the text or change the pill's size.
++        FrameLayout body = new FrameLayout(mActivity);
++        body.setTag("sheet_pill_body");
++        body.setClipChildren(false);
++        body.setClipToPadding(false);
+ 
+         FrameLayout texts = new FrameLayout(mActivity);
+         texts.setTag("sheet_pill_text_stack");
+@@ -5969,17 +5951,53 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 new FrameLayout.LayoutParams(
+                         ViewGroup.LayoutParams.MATCH_PARENT,
+                         ViewGroup.LayoutParams.WRAP_CONTENT,
+-                        Gravity.CENTER_VERTICAL | Gravity.START);
++                        Gravity.CENTER);
+         texts.addView(fromText, fill);
+         texts.addView(
+                 origin,
+                 new FrameLayout.LayoutParams(
+                         ViewGroup.LayoutParams.MATCH_PARENT,
+                         ViewGroup.LayoutParams.WRAP_CONTENT,
+-                        Gravity.CENTER_VERTICAL | Gravity.START));
+-        LinearLayout.LayoutParams textParams =
+-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+-        pill.addView(texts, textParams);
++                        Gravity.CENTER));
++        body.addView(
++                texts,
++                new FrameLayout.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT,
++                        ViewGroup.LayoutParams.MATCH_PARENT));
++
++        ImageView lock = new ImageView(mActivity);
++        lock.setTag("sheet_pill_lock");
++        lock.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
++        lock.setColorFilter(color(0xFFCAC4D0, 0xFF49454F));
++        lock.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
++        lock.setVisibility(View.GONE);
++        int lockId =
++                mActivity.getResources()
++                        .getIdentifier(
++                                "omnibox_https_valid_page_info",
++                                "drawable",
++                                mActivity.getPackageName());
++        if (lockId != 0) lock.setImageResource(lockId);
++        body.addView(
++                lock,
++                new FrameLayout.LayoutParams(
++                        dp(16), dp(16), Gravity.START | Gravity.CENTER_VERTICAL));
++
++        ImageView icon = new ImageView(mActivity);
++        icon.setTag("sheet_pill_icon");
++        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
++        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
++        icon.setVisibility(View.GONE);
++        FrameLayout.LayoutParams iconParams =
++                new FrameLayout.LayoutParams(
++                        dp(16), dp(16), Gravity.START | Gravity.CENTER_VERTICAL);
++        iconParams.setMarginStart(dp(4));
++        body.addView(icon, iconParams);
++        pill.addView(
++                body,
++                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
++        pill.setClipChildren(false);
++        pill.setClipToPadding(false);
+         mMorphFromText = fromText;
+         balancePillPadding();
+ 
+@@ -6028,38 +6046,72 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         balancePillPadding();
+     }
+ 
+-    /** Room the in-flow lock and favicon take at the start of the pill, with the gap. */
++    /**
++     * The 20dp each in-flow icon contributed to the settled pill's width before the text was
++     * centred. The size itself is unchanged; the icons no longer take that room out of the text.
++     */
+     private int pillIconRoom(boolean lockShown, boolean iconShown) {
+-        // The lock is 16dp. The favicon is 16dp with 4dp before it.
+         int icons = 0;
+-        if (lockShown) icons += dp(16);
++        if (lockShown) icons += dp(20);
+         if (iconShown) icons += dp(20);
+-        return icons == 0 ? 0 : icons + dp(PILL_ICON_GAP_DP);
++        return icons;
+     }
+ 
+     /**
+-     * Keeps the text stack centred on the pill. The icons take room at the start of the row, and
+-     * the same room is taken at its end, so the stack's centre is the pill's centre whether the
+-     * icons are in the row (settled pill) or drawn as copies over the bar (the morph). The text
+-     * is centred in the stack and is never translated, so it does not move sideways.
++     * Keeps the text stack filling the pill, with equal insets, so its centre is the pill's
++     * centre. The lock and favicon sit in the start corner, in the same places the pre-centred
++     * row had them, and are drawn over the text rather than shrinking it.
+      */
+     private void balancePillPadding() {
+         LinearLayout pill = mOriginPill;
+         if (pill == null) return;
+-        boolean lockShown = mPillLock != null && mPillLock.getVisibility() == View.VISIBLE;
+-        boolean iconShown = mPillIcon != null && mPillIcon.getVisibility() == View.VISIBLE;
+-        int room = pillIconRoom(lockShown, iconShown);
+         int inset = dp(PILL_INSET_DP);
+-        if (pill.getPaddingStart() != inset || pill.getPaddingEnd() != inset + room) {
+-            pill.setPaddingRelative(inset, 0, inset + room, 0);
++        if (pill.getPaddingStart() != inset || pill.getPaddingEnd() != inset) {
++            pill.setPaddingRelative(inset, 0, inset, 0);
+         }
+         TextView origin = mPillOrigin;
+         if (origin != null
+                 && origin.getParent() instanceof View stack
+-                && stack.getLayoutParams() instanceof LinearLayout.LayoutParams params
+-                && params.getMarginStart() != (room == 0 ? 0 : dp(PILL_ICON_GAP_DP))) {
+-            params.setMarginStart(room == 0 ? 0 : dp(PILL_ICON_GAP_DP));
+-            stack.setLayoutParams(params);
++                && stack.getLayoutParams() instanceof FrameLayout.LayoutParams params) {
++            if (params.width != ViewGroup.LayoutParams.MATCH_PARENT
++                    || params.height != ViewGroup.LayoutParams.MATCH_PARENT
++                    || params.getMarginStart() != 0) {
++                params.width = ViewGroup.LayoutParams.MATCH_PARENT;
++                params.height = ViewGroup.LayoutParams.MATCH_PARENT;
++                params.setMarginStart(0);
++                params.gravity = Gravity.CENTER;
++                stack.setLayoutParams(params);
++            }
++        }
++        placeCornerIcons();
++    }
++
++    /**
++     * Puts the lock at the start inset and the favicon 4dp after it (or 4dp from the start if
++     * there is no lock). That is the corner the linear row used before the text was centred.
++     */
++    private void placeCornerIcons() {
++        applyCornerIconParams(mPillLock, 0);
++        boolean lockShown = mPillLock != null && mPillLock.getVisibility() == View.VISIBLE;
++        applyCornerIconParams(mPillIcon, lockShown ? dp(16) + dp(4) : dp(4));
++    }
++
++    private void applyCornerIconParams(@Nullable ImageView icon, int marginStart) {
++        if (icon == null) return;
++        int gravity = Gravity.START | Gravity.CENTER_VERTICAL;
++        FrameLayout.LayoutParams params =
++                icon.getLayoutParams() instanceof FrameLayout.LayoutParams existing
++                        ? existing
++                        : new FrameLayout.LayoutParams(dp(16), dp(16), gravity);
++        if (params.width != dp(16)
++                || params.height != dp(16)
++                || params.getMarginStart() != marginStart
++                || params.gravity != gravity) {
++            params.width = dp(16);
++            params.height = dp(16);
++            params.setMarginStart(marginStart);
++            params.gravity = gravity;
++            icon.setLayoutParams(params);
+         }
+     }
+ 
+@@ -6110,8 +6162,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     }
+ 
+     /**
+-     * Width of the settled pill: the host, with the room the lock and favicon take at both ends
+-     * so the host is centred, clamped to 96–280dp.
++     * Width of the settled pill: the host, plus 20dp for each of the lock and favicon, plus
++     * 28dp, clamped to 96–280dp. The same size the pill had before the text was centred.
+      */
+     private int pillWidth() {
+         TextView origin = mPillOrigin;
+@@ -6120,11 +6172,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             CharSequence shown = origin.getText();
+             text = Math.round(origin.getPaint().measureText(shown == null ? "" : shown.toString()));
+         }
+-        int room =
++        int icons =
+                 pillIconRoom(
+                         mPillLock != null && mPillLock.getVisibility() == View.VISIBLE,
+                         mPillIcon != null && mPillIcon.getVisibility() == View.VISIBLE);
+-        int width = text + 2 * (dp(PILL_INSET_DP) + room);
++        int width = text + icons + dp(28);
+         int min = dp(PILL_MIN_WIDTH_DP);
+         int max = dp(PILL_MAX_WIDTH_DP);
+         if (width < min) width = min;
+@@ -6637,10 +6689,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             text = Math.round(origin.getPaint().measureText(mOriginLabel));
+             origin.getPaint().setTextSize(saved);
+         }
+-        int room =
++        int icons =
+                 pillIconRoom(
+                         mPillLockVisibility == View.VISIBLE, mPillIconVisibility == View.VISIBLE);
+-        int width = text + 2 * (dp(PILL_INSET_DP) + room);
++        int width = text + icons + dp(28);
+         int min = dp(PILL_MIN_WIDTH_DP);
+         int max = dp(PILL_MAX_WIDTH_DP);
+         if (width < min) width = min;
+@@ -7292,11 +7344,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     }
+ 
+     private void settlePillIconsInFlow() {
+-        restoreFlowIcon(mPillLock, 0);
+-        restoreFlowIcon(mPillIcon, dp(4));
++        restoreFlowIcon(mPillLock);
++        restoreFlowIcon(mPillIcon);
+     }
+ 
+-    private void restoreFlowIcon(@Nullable ImageView icon, int marginStart) {
++    private void restoreFlowIcon(@Nullable ImageView icon) {
+         if (icon == null) return;
+         icon.setTranslationX(0f);
+         icon.setTranslationY(0f);
+@@ -7304,18 +7356,6 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         icon.setScaleY(1f);
+         if (icon.getAlpha() != 1f) icon.setAlpha(1f);
+         int vis = icon == mPillLock ? mPillLockVisibility : mPillIconVisibility;
+-        LinearLayout.LayoutParams params =
+-                icon.getLayoutParams() instanceof LinearLayout.LayoutParams existing
+-                        ? existing
+-                        : new LinearLayout.LayoutParams(dp(16), dp(16));
+-        if (params.width != dp(16)
+-                || params.height != dp(16)
+-                || params.getMarginStart() != marginStart) {
+-            params.width = dp(16);
+-            params.height = dp(16);
+-            params.setMarginStart(marginStart);
+-            icon.setLayoutParams(params);
+-        }
+         if (icon.getVisibility() != vis) icon.setVisibility(vis);
+         balancePillPadding();
+     }
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+old mode 100644
+new mode 100755
+index 5a30fcd..ef934c6
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -3423,8 +3423,8 @@ public class BareVerticalTabsDrawerUnitTest {
+     /**
+      * The pill's text is on the centre it had at the start of the morph, is centred on the pill,
+      * is not moved sideways, and has a box that nothing clips: the stack it sits in does not clip
+-     * its children, spans the text view's width, and is centred on the pill, whatever the icons
+-     * in the row take at its start.
++     * its children, spans the text view's width, and is centred on the pill, whether or not the
++     * lock and favicon are in the start corner.
+      */
+     private void assertTextOnTheCentre(String at, float centre) {
+         View pill = originPill();
+@@ -3514,15 +3514,22 @@ public class BareVerticalTabsDrawerUnitTest {
+         View icon = findTag("sheet_pill_icon");
+         assertEquals(View.VISIBLE, lock.getVisibility());
+         assertEquals(View.VISIBLE, icon.getVisibility());
+-        // The text is where it was without the icons, and the icons are beside it, not under it.
++        // The text is where it was without the icons, centred on the pill. The lock and
++        // favicon sit in the start corner they had before the text was centred, and do not
++        // move the text or change the pill's width from the size it had then.
+         assertTextOnTheCentre("settled, icons in the row", centre);
+-        TextView origin = (TextView) findTag("sheet_pill_origin");
+-        View stack = (View) origin.getParent();
+-        assertTrue(lock.getRight() <= icon.getLeft());
+-        assertTrue(icon.getRight() <= stack.getLeft());
+-        // The same room is taken at the end of the row, so the text box is symmetric.
+         View pill = originPill();
+-        assertEquals(stack.getLeft(), pill.getWidth() - stack.getRight(), 1);
++        int[] pillAt = new int[2];
++        pill.getLocationOnScreen(pillAt);
++        int[] lockAt = new int[2];
++        lock.getLocationOnScreen(lockAt);
++        int[] iconAt = new int[2];
++        icon.getLocationOnScreen(iconAt);
++        // Pre-18495bf row: 10dp inset, 16dp lock, 4dp gap, then the favicon.
++        assertEquals("lock corner", pillAt[0] + px(10), lockAt[0], 1);
++        assertEquals("favicon corner", pillAt[0] + px(10) + px(16) + px(4), iconAt[0], 1);
++        assertTrue(lock.getRight() <= icon.getLeft());
++        assertEquals(centre, pillCentreX(), 1f);
+     }
+ 
+     private int countTag(String tag) {
