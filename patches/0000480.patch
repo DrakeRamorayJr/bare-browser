@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:30:00 -0500
+Subject: [PATCH] Bare: keep the host regular, the favicon in the corner, and
+ only one icon
+
+The morph and the sheet pill were taking the theme's default typeface, often
+sans-serif-medium, so the host looked bold against the regular address bar.
+They now use regular sans-serif in every state.
+
+A short host shrink-wraps and centres the url bar. The status view was still
+tied to the start of that bar, so the favicon travelled with the text and
+jumped to the corner in the morph. The status view stays at the back-button
+barrier, and the host stays centred on its own.
+
+Two favicons could show at once: the morph's copy of the bar icon (drawn at
+that group-centred place inside the pill) together with the sheet pill's own
+icon in the start corner; and, on the close hand-off, the real
+location_bar_site_favicon restored under the still-fading morph_extra_icon
+copy. The real status, favicon and site button stay hidden until that copy
+has faded out, so exactly one favicon is visible in the bar, the morph and
+the sheet pill.
+---
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 4a5451a..4acc7a4 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -6123,10 +6123,18 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         text.setEllipsize(TextUtils.TruncateAt.END);
+         // The host sits on the pill's centre in the bar, through the morph, and in the sheet.
+         text.setGravity(Gravity.CENTER_HORIZONTAL);
++        // A raw TextView would take the theme's default, which is often sans-serif-medium, so
++        // the morph and the sheet pill looked bold against the regular address bar.
++        text.setTypeface(regularAddressTypeface());
+         text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+         return text;
+     }
+ 
++    /** Regular sans-serif, the same weight the address bar uses. */
++    private static Typeface regularAddressTypeface() {
++        return Typeface.create("sans-serif", Typeface.NORMAL);
++    }
++
+     /**
+      * Bottom sheets keep the pill in the handle row, so it rides the sheet's top edge. A top
+      * address bar shrinks in place: the pill stays at the top of the overlay and the sheet stays
+@@ -6838,7 +6846,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+ 
+     private static void matchTextLook(@Nullable TextView view, TextView real) {
+         if (view == null) return;
+-        if (view.getTypeface() != real.getTypeface()) view.setTypeface(real.getTypeface());
++        // The pill keeps regular weight in every state, including the hand-off. Copying the
++        // real bar's typeface is unnecessary and would pick up a medium default if one leaked.
++        Typeface regular = regularAddressTypeface();
++        if (view.getTypeface() != regular) view.setTypeface(regular);
+         if (view.getIncludeFontPadding() != real.getIncludeFontPadding()) {
+             view.setIncludeFontPadding(real.getIncludeFontPadding());
+         }
+@@ -6862,7 +6873,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (view == null) return;
+         view.setTranslationX(0f);
+         view.setTranslationY(0f);
+-        view.setTypeface(null);
++        view.setTypeface(regularAddressTypeface());
+         view.setIncludeFontPadding(true);
+         view.setLetterSpacing(0f);
+         view.setTextScaleX(1f);
+@@ -7274,10 +7285,18 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         restoreAddressView(location, mSavedLocationVis);
+         restoreAddressView(url, mSavedUrlVis);
+         restoreAddressView(background, mSavedBgVis);
+-        restoreAddressView(status, mSavedStatusVis);
+-        restoreAddressView(favicon, mSavedFaviconVis);
+-        restoreAddressView(siteButton, mSavedSiteButtonVis);
+-        mAddressCaptured = false;
++        // The status view and the page favicon stay hidden until the morph's copy of them
++        // has faded out. Showing both at once is the doubled favicon inside the pill.
++        if (mCloseReveal && mMorphActive && morphHandoffAlpha() > 0.001f) {
++            hideAddressStatus(status);
++            hideAddressView(favicon);
++            hideAddressView(siteButton);
++        } else {
++            restoreAddressView(status, mSavedStatusVis);
++            restoreAddressView(favicon, mSavedFaviconVis);
++            restoreAddressView(siteButton, mSavedSiteButtonVis);
++            mAddressCaptured = false;
++        }
+     }
+ 
+     private void killWindowAnimations(@Nullable Window window) {
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index ef934c6..834b61f 100644
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -2554,14 +2554,23 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertEquals(0f, copy.getTranslationX(), 0.001f);
+         mDrawer.revealCloseHandoffForTesting();
+         assertEquals(View.VISIBLE, status.getVisibility());
+-        assertEquals(1f, status.getAlpha(), 0f);
++        // The real status and favicon stay at alpha 0 while the morph copy is still
++        // fading, so only one favicon is drawn. Visibility stays so the bar keeps
++        // its resting padding.
++        assertEquals(0f, status.getAlpha(), 0f);
+         assertEquals(resting, bar.getPaddingLeft());
+         assertEquals(0f, copy.getTranslationX(), 0.001f);
+         for (float fade : new float[] {0.25f, 0.5f}) {
+             mDrawer.setCloseHandoffFadeForTesting(fade);
++            assertEquals("status alpha at fade " + fade, 0f, status.getAlpha(), 0f);
+             assertEquals("padding at fade " + fade, resting, bar.getPaddingLeft());
+             assertEquals("shift at fade " + fade, 0f, copy.getTranslationX(), 0.001f);
+         }
++        mDrawer.setCloseHandoffFadeForTesting(1f);
++        assertEquals(View.VISIBLE, status.getVisibility());
++        assertEquals(1f, status.getAlpha(), 0f);
++        assertEquals(resting, bar.getPaddingLeft());
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+     }
+ 
+     @Test
+@@ -3444,11 +3453,16 @@ public class BareVerticalTabsDrawerUnitTest {
+             assertEquals("width " + at, stack.getWidth(), text.getWidth());
+             assertEquals("centre " + at, centre, textCentreX(text), 1f);
+             assertEquals("pill centre " + at, pillCentreX(), textCentreX(text), 1f);
+-            int style =
+-                    text.getTypeface() == null
+-                            ? android.graphics.Typeface.NORMAL
+-                            : text.getTypeface().getStyle();
+-            assertEquals("weight " + at, android.graphics.Typeface.NORMAL, style);
++            android.graphics.Typeface typeface = text.getTypeface();
++            assertNotNull("typeface " + at, typeface);
++            assertEquals(
++                    "style " + at, android.graphics.Typeface.NORMAL, typeface.getStyle());
++            assertFalse("bold " + at, typeface.isBold());
++            assertEquals(
++                    "family " + at,
++                    android.graphics.Typeface.create(
++                            "sans-serif", android.graphics.Typeface.NORMAL),
++                    typeface);
+         }
+         assertTrue("a text is shown " + at, shown > 0);
+         assertTrue("pill is shown " + at, pill.getWidth() > 0);
+@@ -3532,6 +3546,163 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertEquals(centre, pillCentreX(), 1f);
+     }
+ 
++    /** Visible, unfaded views that show the page's favicon in the bar, the morph or the pill. */
++    private int visibleFaviconCount() {
++        int n = 0;
++        View barIcon = mActivity.findViewById(org.chromium.chrome.R.id.location_bar_site_favicon);
++        if (isDrawnFavicon(barIcon)) n++;
++        View pillIcon = findTag("sheet_pill_icon");
++        if (isDrawnFavicon(pillIcon)) n++;
++        n += countDrawnFaviconsWithTag("morph_extra_icon");
++        return n;
++    }
++
++    private int countDrawnFaviconsWithTag(String tag) {
++        return countDrawnFaviconTags(content(), tag);
++    }
++
++    private int countDrawnFaviconTags(View view, String tag) {
++        int n = 0;
++        if (tag.equals(view.getTag()) && isDrawnFavicon(view)) n++;
++        if (view instanceof ViewGroup group) {
++            for (int i = 0; i < group.getChildCount(); i++) {
++                n += countDrawnFaviconTags(group.getChildAt(i), tag);
++            }
++        }
++        return n;
++    }
++
++    private static boolean isDrawnFavicon(View view) {
++        return view != null
++                && view.getVisibility() == View.VISIBLE
++                && view.getAlpha() > 0.001f
++                && view.getWidth() > 0
++                && view.getHeight() > 0
++                && view.isAttachedToWindow();
++    }
++
++    private static float viewLeftOnScreen(View view) {
++        int[] at = new int[2];
++        view.getLocationOnScreen(at);
++        return at[0];
++    }
++
++    /** The one drawn favicon in the bar, the morph or the pill, or null if there is not exactly one. */
++    private View theDrawnFavicon() {
++        java.util.ArrayList<View> drawn = new java.util.ArrayList<>();
++        View barIcon = mActivity.findViewById(org.chromium.chrome.R.id.location_bar_site_favicon);
++        if (isDrawnFavicon(barIcon)) drawn.add(barIcon);
++        collectDrawnFaviconTags(content(), "sheet_pill_icon", drawn);
++        collectDrawnFaviconTags(content(), "morph_extra_icon", drawn);
++        return drawn.size() == 1 ? drawn.get(0) : null;
++    }
++
++    private void collectDrawnFaviconTags(View view, String tag, java.util.List<View> out) {
++        if (tag.equals(view.getTag()) && isDrawnFavicon(view)) out.add(view);
++        if (view instanceof ViewGroup group) {
++            for (int i = 0; i < group.getChildCount(); i++) {
++                collectDrawnFaviconTags(group.getChildAt(i), tag, out);
++            }
++        }
++    }
++
++    /**
++     * Places the bar favicon in the start corner of the bar, the way the real status view sits
++     * after the text is centred on its own.
++     */
++    private void placeFaviconInTheStartCorner(View bar, android.widget.ImageView icon) {
++        icon.layout(
++                bar.getLeft() + px(10),
++                bar.getTop() + px(12),
++                bar.getLeft() + px(10) + px(24),
++                bar.getTop() + px(36));
++    }
++
++    @Test
++    public void testBarFaviconStaysInTheStartCornerAndOnlyOneIsVisibleThroughTheMorph() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        TextView bar = barWithInsetText();
++        bar.setText("noai.duckduckgo.com");
++        bar.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.CENTER_VERTICAL);
++        android.widget.ImageView favicon = keptStatusIcon();
++        if (favicon.getDrawable() == null) favicon.setImageDrawable(new ColorDrawable(0xFFFF0000));
++        content().addView(
++                bar,
++                new FrameLayout.LayoutParams(
++                        px(280), px(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
++        content().addView(favicon, new FrameLayout.LayoutParams(px(24), px(24), Gravity.BOTTOM));
++        // The sheet is not open yet: lay the bar out and park the favicon in the start corner
++        // so we can read its resting left edge before the morph hides it.
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        // Open enough to create the overlay, then close? No: measure the content first.
++        content().measure(
++                View.MeasureSpec.makeMeasureSpec(px(400), View.MeasureSpec.EXACTLY),
++                View.MeasureSpec.makeMeasureSpec(px(800), View.MeasureSpec.EXACTLY));
++        content().layout(0, 0, px(400), px(800));
++        placeFaviconInTheStartCorner(bar, favicon);
++        float restLeft = viewLeftOnScreen(favicon);
++        assertTrue("bar favicon is shown at rest", isDrawnFavicon(favicon));
++        assertEquals("one favicon at rest", 1, visibleFaviconCount());
++
++        // Now start the pull, keeping the favicon in that same corner on every frame so the
++        // morph reads the resting rect it would have on the real bar.
++        mDrawer.beginToolbarPull();
++        View root = (View) findTag("sheet_actions").getParent().getParent();
++        content().layout(0, 0, px(400), px(800));
++        layoutOverlay(root, px(400), px(800));
++        placeFaviconInTheStartCorner(bar, favicon);
++        pullFrame(0.004f);
++        placeFaviconInTheStartCorner(bar, favicon);
++        assertEquals("one favicon at morph start", 1, visibleFaviconCount());
++        View start = theDrawnFavicon();
++        assertNotNull("a favicon is drawn at morph start", start);
++        assertEquals("no jump at morph start", restLeft, viewLeftOnScreen(start), 1f);
++
++        for (float progress : new float[] {0.01f, 0.05f, 0.1f, 0.2f, 0.3f, 0.45f}) {
++            pullFrame(progress);
++            placeFaviconInTheStartCorner(bar, favicon);
++            // Never two. Mid-open the kept copies fade; the in-flow icon is hidden
++            // until the pill parks, so the count may be 0, but it must not go above 1.
++            assertTrue(
++                    "at most one favicon opening " + progress + " was " + visibleFaviconCount(),
++                    visibleFaviconCount() <= 1);
++        }
++        // Parked at the sheet, the pill's own favicon is the one in the start corner.
++        mDrawer.open();
++        mDrawer.finishAnimationForTesting();
++        mDrawer.showPillIconsForTesting();
++        content().layout(0, 0, px(400), px(800));
++        layoutOverlay(root, px(400), px(800));
++        mDrawer.showPillIconsForTesting();
++        assertEquals("one favicon in the sheet pill", 1, visibleFaviconCount());
++        startTheClose();
++        for (float progress : new float[] {0.4f, 0.25f, 0.1f, 0.04f, 0.002f}) {
++            mDrawer.applyProgressForTesting(progress);
++            placeFaviconInTheStartCorner(bar, favicon);
++            assertTrue(
++                    "at most one favicon closing " + progress + " was " + visibleFaviconCount(),
++                    visibleFaviconCount() <= 1);
++        }
++        mDrawer.endAnimationForTesting();
++        placeFaviconInTheStartCorner(bar, favicon);
++        assertEquals("one favicon at the hand-off", 1, visibleFaviconCount());
++        View handoff = theDrawnFavicon();
++        assertNotNull(handoff);
++        assertEquals("no jump at the hand-off", restLeft, viewLeftOnScreen(handoff), 1f);
++        mDrawer.revealCloseHandoffForTesting();
++        for (float fade : new float[] {0.3f, 0.7f, 1f}) {
++            mDrawer.setCloseHandoffFadeForTesting(fade);
++            placeFaviconInTheStartCorner(bar, favicon);
++            assertEquals("one favicon at fade " + fade, 1, visibleFaviconCount());
++        }
++        // The bar's own favicon is back, in the same corner, and is the only one drawn.
++        assertTrue("bar favicon is shown at the hand-back", isDrawnFavicon(favicon));
++        assertEquals("one favicon at the hand-back", 1, visibleFaviconCount());
++        assertEquals("no jump at the hand-back", restLeft, viewLeftOnScreen(favicon), 1f);
++    }
++
++
+     private int countTag(String tag) {
+         return countTag(content(), tag);
+     }
+diff --git a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
+index 46b9b1d..91f44b4 100644
+--- a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
++++ b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
+@@ -213,10 +213,15 @@ class LocationBarPhone extends LocationBarLayout {
+                 (ConstraintLayout.LayoutParams) mBackButton.getLayoutParams();
+ 
+         if (shouldCenter) {
+-            // Bare centres the address text on its own and hangs the status view, which holds
+-            // the site icon at rest, off its start, rather than centring the two as a group.
++            // Bare centres the address text on its own. The status view, which holds the site
++            // icon at rest, stays at the start of the bar (after the back-button barrier), the
++            // same corner it had before a short host made the url fit the centering path. It
++            // must not stay end-tied to the shrink-wrapped url bar: that hangs the icon off
++            // the text and centres the two as a group, so the favicon jumps on every pull.
+             statusParams.startToStart = ConstraintLayout.LayoutParams.UNSET;
+-            statusParams.startToEnd = ConstraintLayout.LayoutParams.UNSET;
++            statusParams.startToEnd = R.id.back_button_barrier;
++            statusParams.endToStart = ConstraintLayout.LayoutParams.UNSET;
++            statusParams.endToEnd = ConstraintLayout.LayoutParams.UNSET;
+ 
+             urlBarParams.startToEnd = ConstraintLayout.LayoutParams.UNSET;
+             urlBarParams.startToStart = ConstraintLayout.LayoutParams.PARENT_ID;
+@@ -238,6 +243,8 @@ class LocationBarPhone extends LocationBarLayout {
+             // Restore original constraints to fill space between barriers.
+             statusParams.startToStart = ConstraintLayout.LayoutParams.UNSET;
+             statusParams.startToEnd = R.id.back_button_barrier;
++            statusParams.endToStart = R.id.url_bar;
++            statusParams.endToEnd = ConstraintLayout.LayoutParams.UNSET;
+             statusParams.horizontalChainStyle = ConstraintLayout.LayoutParams.CHAIN_SPREAD_INSIDE;
+ 
+             urlBarParams.startToStart = ConstraintLayout.LayoutParams.UNSET;
+diff --git a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhoneUnitTest.java b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhoneUnitTest.java
+index 15aaa68..d62f9ca 100644
+--- a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhoneUnitTest.java
++++ b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhoneUnitTest.java
+@@ -138,6 +138,7 @@ public class LocationBarPhoneUnitTest {
+         showUrl(SHORT_URL);
+ 
+         assertUrlBarCentered();
++        assertStatusInTheStartCorner();
+         assertFalse(mUrlBar.isHorizontallyScrollable());
+         assertEquals(0, mUrlBar.getScrollX());
+     }
+@@ -180,19 +181,18 @@ public class LocationBarPhoneUnitTest {
+     }
+ 
+     @Test
+-    public void urlBarShifts_whenStatusViewHidden() {
++    public void urlBarStaysCentred_whenStatusViewHidden() {
+         showUrl(SHORT_URL);
+-        int leftWithStatusView = mUrlBar.getLeft();
++        assertUrlBarCentered();
++        assertStatusInTheStartCorner();
++        float centreWithStatus = urlBarCentre();
+ 
+         mStatusView.setVisibility(View.GONE);
+         layoutAtWidth(mLocationBarWidthPx);
+ 
+-        assertNotEquals(
+-                "URL bar should move when the status view is hidden",
+-                leftWithStatusView,
+-                mUrlBar.getLeft());
+-        // With neither the status view nor the back button on screen, the location bar takes on the
+-        // icon start padding, and the clump is centered inside what remains.
++        // The text is centred in the bar on its own, so hiding the status view does not
++        // slide it. Padding may change; the text stays on the same centre to a pixel.
++        assertEquals("url centre without the status", centreWithStatus, urlBarCentre(), 1f);
+         assertEquals(
+                 mLocationBar
+                         .getResources()
+@@ -205,6 +205,7 @@ public class LocationBarPhoneUnitTest {
+     public void urlBarRecenters_afterLongUrlReplacedByShortUrl() {
+         showUrl(SHORT_URL);
+         assertUrlBarCentered();
++        assertStatusInTheStartCorner();
+         int centeredLeft = mUrlBar.getLeft();
+ 
+         showUrl(LONG_URL);
+@@ -213,6 +214,7 @@ public class LocationBarPhoneUnitTest {
+ 
+         showUrl(SHORT_URL);
+         assertUrlBarCentered();
++        assertStatusInTheStartCorner();
+         assertFalse(mUrlBar.isHorizontallyScrollable());
+         assertEquals(0, mUrlBar.getScrollX());
+     }
+@@ -295,17 +297,16 @@ public class LocationBarPhoneUnitTest {
+     }
+ 
+     /**
+-     * Asserts the status view and URL bar clump is horizontally centered in the location bar.
++     * Asserts the URL bar (the address text) is horizontally centred in the location bar.
+      *
+-     * <p>The clump is centered within the content box, so the location bar's own horizontal padding
+-     * must be discounted. {@link LocationBarLayout#updateStartPadding()} applies {@code
++     * <p>The status view stays in the start corner and is not part of this centre. The location
++     * bar's own horizontal padding must be discounted. {@link
++     * LocationBarLayout#updateStartPadding()} applies {@code
+      * R.dimen.location_bar_icon_starting_padding} whenever the status view and the back button are
+      * both hidden, which would otherwise read as an off-centre URL bar.
+      */
+     private void assertUrlBarCentered() {
+-        boolean isStatusVisible = mStatusView.getVisibility() == View.VISIBLE;
+-        int clumpLeft = isStatusVisible ? mStatusView.getLeft() : mUrlBar.getLeft();
+-        int leftSpace = clumpLeft - mLocationBar.getPaddingLeft();
++        int leftSpace = mUrlBar.getLeft() - mLocationBar.getPaddingLeft();
+         int rightSpace =
+                 mLocationBar.getWidth() - mLocationBar.getPaddingRight() - mUrlBar.getRight();
+ 
+@@ -313,6 +314,24 @@ public class LocationBarPhoneUnitTest {
+                 "URL bar is not centered", leftSpace, rightSpace, LAYOUT_ROUNDING_TOLERANCE_PX);
+     }
+ 
++    /**
++     * Asserts the status view, which holds the site icon at rest, sits in the start corner of the
++     * location bar, after the bar's own start padding (and the back-button barrier, which is the
++     * parent start when that button is gone).
++     */
++    private void assertStatusInTheStartCorner() {
++        assertEquals(View.VISIBLE, mStatusView.getVisibility());
++        assertEquals(
++                "status is not in the start corner",
++                mLocationBar.getPaddingLeft(),
++                mStatusView.getLeft(),
++                LAYOUT_ROUNDING_TOLERANCE_PX);
++    }
++
++    private float urlBarCentre() {
++        return (mUrlBar.getLeft() + mUrlBar.getRight()) / 2f;
++    }
++
+     /** Asserts the URL bar spans the whole gap between the status view and the action buttons. */
+     private void assertUrlBarFillsAvailableSpace() {
+         View actionButtonsSegment = mLocationBar.findViewById(R.id.action_buttons_segment);
