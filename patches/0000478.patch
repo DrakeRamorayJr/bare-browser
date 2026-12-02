@@ -1,0 +1,759 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:56:00 -0500
+Subject: [PATCH] Bare: keep the pill's host text on the pill's centre through
+ the tab-sheet morph
+
+The host in the tab-sheet pill is centred on the pill in the bar, through the
+whole morph, and in the sheet-top pill, so it no longer slides sideways. It was
+laid out at the start of a text stack that sat after the icon slots, clipped to
+that stack, and walked toward the glyphs of the real bar with a translation
+and a padding that changed with progress. The text view is now centred, spans
+the stack, is never translated sideways, and the stack does not clip it. The
+lock and favicon take the same room at both ends of the row, so the stack is
+centred on the pill whether they are in the row or drawn as copies over the bar.
+Only the baseline, size, colour and alpha change with progress.
+---
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 415af6f..7bdafcb 100755
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -186,6 +186,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private static final float HANDLE_TOUCH_DP = 48f;
+     private static final float PILL_HEIGHT_DP = 32f;
+     private static final float PILL_MIN_WIDTH_DP = 96f;
++    /** Padding on both sides of the pill, before the room the visible icons take. */
++    private static final float PILL_INSET_DP = 10f;
++    /** Gap between the icons and the text, on the icon side only. */
++    private static final float PILL_ICON_GAP_DP = 6f;
+     private static final float PILL_MAX_WIDTH_DP = 280f;
+     /** The real bar is gone by this fraction of the shrink, so its text never sits under the pill. */
+     private static final float TOOLBAR_FADE_SHRINK = 0.35f;
+@@ -344,12 +348,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private int mRestBarW;
+     private int mRestBarH;
+     /**
+-     * URL glyphs and bar icons, relative to {@link #mRestBarX}, captured while the
+-     * bar is still. A sheet layout pass moves those views; the parked morph must
+-     * not copy the moved positions.
++     * Bar icons, relative to {@link #mRestBarX}, captured while the bar is still. A sheet
++     * layout pass moves those views; the parked morph must not copy the moved positions.
+      */
+-    private int mRestTextLead = -1;
+-    private int mRestTextTrail = -1;
+     private int mRestIconCount;
+     private final int[] mRestIconId = new int[16];
+     private final int[] mRestIconL = new int[16];
+@@ -458,13 +459,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private float mBarCornerRadius;
+     private float mModernBarRadiusPx = -1f;
+     private int mBarTextColor;
+-    private int mBarTextPadStart = -1;
+-    private int mBarTextPadEnd = -1;
+     private float mBarTextSizePx;
+     private @Nullable String mCachedBarUrl;
+     private final int[] mHostOnScreen = new int[2];
+     private final int[] mBarOnScreen = new int[2];
+-    private final int[] mUrlOnScreen = new int[2];
+     private @Nullable EditText mSearchField;
+     private @Nullable View mSearchClear;
+     // Takes focus from the field, as the address bar's own focus thief does, so clearing the
+@@ -5921,7 +5919,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         pill.setTag("sheet_origin_pill");
+         pill.setOrientation(LinearLayout.HORIZONTAL);
+         pill.setGravity(Gravity.CENTER_VERTICAL);
+-        pill.setPaddingRelative(dp(10), 0, dp(12), 0);
++        pill.setPaddingRelative(dp(PILL_INSET_DP), 0, dp(PILL_INSET_DP), 0);
+         pill.setVisibility(View.GONE);
+         pill.setClickable(true);
+         pill.setFocusable(false);
+@@ -5959,6 +5957,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+ 
+         FrameLayout texts = new FrameLayout(mActivity);
+         texts.setTag("sheet_pill_text_stack");
++        // The text is centred in this box and never moved sideways, so nothing may clip it.
++        texts.setClipChildren(false);
++        texts.setClipToPadding(false);
+         TextView fromText = newPillText();
+         fromText.setTag("morph_from_text");
+         fromText.setVisibility(View.GONE);
+@@ -5978,9 +5979,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                         Gravity.CENTER_VERTICAL | Gravity.START));
+         LinearLayout.LayoutParams textParams =
+                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+-        textParams.setMarginStart(dp(6));
+         pill.addView(texts, textParams);
+         mMorphFromText = fromText;
++        balancePillPadding();
+ 
+         pill.setOnClickListener(v -> closeAndFocusOmnibox());
+         pill.setOnTouchListener(this::onOriginPillTouch);
+@@ -6024,6 +6025,42 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (mMorphActive && bottomBarMorph()) return;
+         if (icon != null && icon.getVisibility() != iconVis) icon.setVisibility(iconVis);
+         if (lock != null && lock.getVisibility() != lockVis) lock.setVisibility(lockVis);
++        balancePillPadding();
++    }
++
++    /** Room the in-flow lock and favicon take at the start of the pill, with the gap. */
++    private int pillIconRoom(boolean lockShown, boolean iconShown) {
++        // The lock is 16dp. The favicon is 16dp with 4dp before it.
++        int icons = 0;
++        if (lockShown) icons += dp(16);
++        if (iconShown) icons += dp(20);
++        return icons == 0 ? 0 : icons + dp(PILL_ICON_GAP_DP);
++    }
++
++    /**
++     * Keeps the text stack centred on the pill. The icons take room at the start of the row, and
++     * the same room is taken at its end, so the stack's centre is the pill's centre whether the
++     * icons are in the row (settled pill) or drawn as copies over the bar (the morph). The text
++     * is centred in the stack and is never translated, so it does not move sideways.
++     */
++    private void balancePillPadding() {
++        LinearLayout pill = mOriginPill;
++        if (pill == null) return;
++        boolean lockShown = mPillLock != null && mPillLock.getVisibility() == View.VISIBLE;
++        boolean iconShown = mPillIcon != null && mPillIcon.getVisibility() == View.VISIBLE;
++        int room = pillIconRoom(lockShown, iconShown);
++        int inset = dp(PILL_INSET_DP);
++        if (pill.getPaddingStart() != inset || pill.getPaddingEnd() != inset + room) {
++            pill.setPaddingRelative(inset, 0, inset + room, 0);
++        }
++        TextView origin = mPillOrigin;
++        if (origin != null
++                && origin.getParent() instanceof View stack
++                && stack.getLayoutParams() instanceof LinearLayout.LayoutParams params
++                && params.getMarginStart() != (room == 0 ? 0 : dp(PILL_ICON_GAP_DP))) {
++            params.setMarginStart(room == 0 ? 0 : dp(PILL_ICON_GAP_DP));
++            stack.setLayoutParams(params);
++        }
+     }
+ 
+     private TextView newPillText() {
+@@ -6032,6 +6069,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+         text.setSingleLine(true);
+         text.setEllipsize(TextUtils.TruncateAt.END);
++        // The host sits on the pill's centre in the bar, through the morph, and in the sheet.
++        text.setGravity(Gravity.CENTER_HORIZONTAL);
+         text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+         return text;
+     }
+@@ -6070,7 +6109,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         }
+     }
+ 
+-    /** Content width of the settled pill: host, plus lock and favicon, clamped to 96–280dp. */
++    /**
++     * Width of the settled pill: the host, with the room the lock and favicon take at both ends
++     * so the host is centred, clamped to 96–280dp.
++     */
+     private int pillWidth() {
+         TextView origin = mPillOrigin;
+         int text = dp(48);
+@@ -6078,10 +6120,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             CharSequence shown = origin.getText();
+             text = Math.round(origin.getPaint().measureText(shown == null ? "" : shown.toString()));
+         }
+-        int icons = 0;
+-        if (mPillLock != null && mPillLock.getVisibility() == View.VISIBLE) icons += dp(20);
+-        if (mPillIcon != null && mPillIcon.getVisibility() == View.VISIBLE) icons += dp(20);
+-        int width = text + icons + dp(28);
++        int room =
++                pillIconRoom(
++                        mPillLock != null && mPillLock.getVisibility() == View.VISIBLE,
++                        mPillIcon != null && mPillIcon.getVisibility() == View.VISIBLE);
++        int width = text + 2 * (dp(PILL_INSET_DP) + room);
+         int min = dp(PILL_MIN_WIDTH_DP);
+         int max = dp(PILL_MAX_WIDTH_DP);
+         if (width < min) width = min;
+@@ -6212,8 +6255,6 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         FrameLayout root = mRoot;
+         mBarWidthPx = 0;
+         mBarHeightPx = 0;
+-        mBarTextPadStart = dp(10);
+-        mBarTextPadEnd = dp(12);
+         mBarFillCaptured = false;
+         mBarTextColor = themeOnSurface();
+         mBarTextSizePx =
+@@ -6292,16 +6333,6 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         mBarHeightPx = location.getHeight();
+         mBarLeftPx = mBarOnScreen[0] - mHostOnScreen[0];
+         mBarTopPx = mBarOnScreen[1] - mHostOnScreen[1];
+-        if (url != null && url.getWidth() > 0 && url.isAttachedToWindow()) {
+-            url.getLocationOnScreen(mUrlOnScreen);
+-            mBarTextPadStart = Math.max(0, mUrlOnScreen[0] - mBarOnScreen[0]);
+-            mBarTextPadEnd =
+-                    Math.max(
+-                            0,
+-                            mBarOnScreen[0]
+-                                    + location.getWidth()
+-                                    - (mUrlOnScreen[0] + url.getWidth()));
+-        }
+         captureRestBar(location);
+         applyRestBar(root);
+     }
+@@ -6366,18 +6397,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         mHandoffLive = true;
+     }
+ 
+-    /** URL inset and icon rects while the bar is on its resting coordinates. */
++    /** Icon rects while the bar is on its resting coordinates. */
+     private void captureRestContent(View location) {
+-        View url = mActivity.findViewById(R.id.url_bar);
+-        mRestTextLead = -1;
+-        mRestTextTrail = -1;
+-        if (url instanceof TextView text && url.getWidth() > 0 && url.isAttachedToWindow()) {
+-            int[] at = new int[2];
+-            url.getLocationOnScreen(at);
+-            mRestTextLead = Math.max(0, at[0] + text.getCompoundPaddingStart() - mRestBarX);
+-            int textRight = at[0] + url.getWidth() - text.getCompoundPaddingEnd();
+-            mRestTextTrail = Math.max(0, mRestBarX + mRestBarW - textRight);
+-        }
+         int savedW = mBarWidthPx;
+         int savedH = mBarHeightPx;
+         mBarWidthPx = mRestBarW;
+@@ -6616,10 +6637,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             text = Math.round(origin.getPaint().measureText(mOriginLabel));
+             origin.getPaint().setTextSize(saved);
+         }
+-        int icons = 0;
+-        if (mPillLockVisibility == View.VISIBLE) icons += dp(20);
+-        if (mPillIconVisibility == View.VISIBLE) icons += dp(20);
+-        int width = text + icons + dp(28);
++        int room =
++                pillIconRoom(
++                        mPillLockVisibility == View.VISIBLE, mPillIconVisibility == View.VISIBLE);
++        int width = text + 2 * (dp(PILL_INSET_DP) + room);
+         int min = dp(PILL_MIN_WIDTH_DP);
+         int max = dp(PILL_MAX_WIDTH_DP);
+         if (width < min) width = min;
+@@ -6690,32 +6711,9 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         float originAlpha = same ? 1f : swap;
+         if (origin.getAlpha() != originAlpha) origin.setAlpha(originAlpha);
+         origin.setTextColor(textColor);
+-        int lead = mBarTextPadStart;
+-        int trail = mBarTextPadEnd;
+-        // Parked and the first frame use the resting glyph inset. Live url bounds
+-        // move once the sheet changes toolbar layout. A close keeps it the whole way down:
+-        // the inset of the url view itself is the glyph inset less its own padding, and
+-        // dropping to it for the last frames before the hand-off moves the text and the
+-        // point it ellipsizes at by that padding.
+-        if ((eased <= 0.001f || mMorphClosing) && mRestTextLead >= 0) {
+-            lead = mRestTextLead;
+-            trail = mRestTextTrail;
+-        }
+-        int padStart = Math.round(lerp(Math.max(0, lead), dp(10), eased));
+-        int padEnd = Math.round(lerp(Math.max(0, trail), dp(12), eased));
+-        if (pill.getPaddingStart() != padStart || pill.getPaddingEnd() != padEnd) {
+-            pill.setPaddingRelative(padStart, 0, padEnd, 0);
+-        }
+-        if (eased >= 1f) setTextStackMargin(dp(6));
+-    }
+-
+-    private void setTextStackMargin(int margin) {
+-        TextView origin = mPillOrigin;
+-        if (origin == null || !(origin.getParent() instanceof View stack)) return;
+-        if (!(stack.getLayoutParams() instanceof LinearLayout.LayoutParams params)) return;
+-        if (params.getMarginStart() == margin) return;
+-        params.setMarginStart(margin);
+-        stack.setLayoutParams(params);
++        // The host stays on the pill's centre: no inset follows the real glyphs and no text is
++        // moved sideways. Only size, colour, alpha and the vertical place change with progress.
++        balancePillPadding();
+     }
+ 
+     /**
+@@ -6796,7 +6794,6 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             view.setLetterSpacing(real.getLetterSpacing());
+         }
+         if (view.getTextScaleX() != real.getTextScaleX()) view.setTextScaleX(real.getTextScaleX());
+-        if (view.getEllipsize() != real.getEllipsize()) view.setEllipsize(real.getEllipsize());
+     }
+ 
+     /** Puts the pill's text back to the look it has outside a hand-off. */
+@@ -6821,9 +6818,10 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     }
+ 
+     /**
+-     * Moves the pill's text so its first glyph and its baseline sit exactly where the real url
+-     * text draws them. The pill centres a text box and the bar lays its own out, so the two
+-     * differ by a few pixels even with the same font. Reads the layouts, not constants.
++     * Moves the pill's text vertically so its baseline sits where the real url text draws it.
++     * The pill centres a text box and the bar lays its own out, so the two differ by a few
++     * pixels even with the same font. Reads the layouts, not constants. The text is never moved
++     * sideways: it is centred on the pill, as the real url text is centred on the bar.
+      */
+     private void alignMorphText(@Nullable TextView real) {
+         TextView[] views = {mPillOrigin, mMorphFromText};
+@@ -6844,17 +6842,17 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 view.setTranslationY(0f);
+                 continue;
+             }
+-            view.setTranslationX(target[0] - own[0]);
++            view.setTranslationX(0f);
+             view.setTranslationY(target[1] - own[1]);
+         }
+     }
+ 
+     /**
+-     * The same alignment for the frames before the hand-off, while the pill is still on its way
+-     * down to the bar. The shift is the gap between the real glyphs, as they sit in the bar, and
+-     * the pill's glyphs, as they sit in the pill, and it fades out as the pill takes the shape of
+-     * the small pill. At the bar rect it is the whole alignment the hand-off makes, so the first
+-     * frame of the hand-off moves nothing.
++     * The same vertical alignment for the frames before the hand-off, while the pill is still on
++     * its way down to the bar. The shift is the gap between the real baseline, as it sits in the
++     * bar, and the pill's baseline, as it sits in the pill, and it fades out as the pill takes the
++     * shape of the small pill. At the bar rect it is the whole alignment the hand-off makes, so
++     * the first frame of the hand-off moves nothing.
+      */
+     private void alignMorphTextTowardsReal(float eased) {
+         TextView real = liveBarText();
+@@ -6883,7 +6881,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 view.setTranslationY(0f);
+                 continue;
+             }
+-            view.setTranslationX(keep * ((target[0] - barAt[0]) - (own[0] - pillAt[0])));
++            view.setTranslationX(0f);
+             view.setTranslationY(keep * ((target[1] - barAt[1]) - (own[1] - pillAt[1])));
+         }
+         mMorphTextShifted = true;
+@@ -7140,7 +7138,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         }
+         LinearLayout pill = mOriginPill;
+         if (pill == null) return;
+-        pill.setPaddingRelative(dp(10), 0, dp(12), 0);
++        balancePillPadding();
+         pill.setAlpha(1f);
+         pill.setTranslationX(0f);
+         pill.setTranslationY(0f);
+@@ -7286,6 +7284,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         mMorphGuard = null;
+     }
+ 
++    /** Puts the lock and favicon in the row, as they are on a secure page with an icon. */
++    void showPillIconsForTesting() {
++        mPillLockVisibility = View.VISIBLE;
++        mPillIconVisibility = View.VISIBLE;
++        settlePillIconsInFlow();
++    }
++
+     private void settlePillIconsInFlow() {
+         restoreFlowIcon(mPillLock, 0);
+         restoreFlowIcon(mPillIcon, dp(4));
+@@ -7312,11 +7317,13 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             icon.setLayoutParams(params);
+         }
+         if (icon.getVisibility() != vis) icon.setVisibility(vis);
++        balancePillPadding();
+     }
+ 
+     private void hideInFlowIcon(@Nullable ImageView icon) {
+         if (icon == null) return;
+         if (icon.getVisibility() != View.GONE) icon.setVisibility(View.GONE);
++        balancePillPadding();
+     }
+ 
+     private void clearMorphFloats() {
+@@ -7575,7 +7582,6 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if ((keptGhost || live) && eased < 1f) {
+             hideInFlowIcon(mPillLock);
+             hideInFlowIcon(mPillIcon);
+-            setTextStackMargin(0);
+         }
+     }
+ 
+@@ -7951,7 +7957,6 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+                 mMorphTextMatched = true;
+                 hideInFlowIcon(mPillLock);
+                 hideInFlowIcon(mPillIcon);
+-                setTextStackMargin(0);
+             }
+             placePillOnRoot(pill, root, width, height, left, top);
+             if (live) {
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 1ca493e..5a30fcd 100755
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -1952,7 +1952,7 @@ public class BareVerticalTabsDrawerUnitTest {
+     }
+ 
+     @Test
+-    public void testCloseHandoffTextSitsWhereTheRealUrlTextDraws() {
++    public void testCloseHandoffTextSitsOnThePillCentreAndTheRealBaseline() {
+         setAddressBarOnTop(false);
+         BareTabsStyle.setStyle(BareTabsStyle.SHEET);
+         TextView bar = new TextView(mActivity);
+@@ -1971,7 +1971,10 @@ public class BareVerticalTabsDrawerUnitTest {
+             assertEquals(bar.getIncludeFontPadding(), copy.getIncludeFontPadding());
+             float[] real = glyphOrigin(bar);
+             float[] drawn = glyphOrigin(copy);
+-            assertEquals("x at " + fade, real[0], drawn[0], 0.6f);
++            // The text is centred on the pill and never moved sideways. Only the baseline is
++            // matched to the real url text.
++            assertEquals("x shift at " + fade, 0f, copy.getTranslationX(), 0.001f);
++            assertEquals("centre at " + fade, pillCentreX(), textCentreX(copy), 1f);
+             assertEquals("baseline at " + fade, real[1], drawn[1], 0.6f);
+         }
+     }
+@@ -2259,11 +2262,16 @@ public class BareVerticalTabsDrawerUnitTest {
+      */
+     private void pullOpenOnABar(
+             View bar, android.widget.ImageView icon, float... progressFrames) {
++        pullOpenOnABarAt(Gravity.BOTTOM, bar, icon, progressFrames);
++    }
++
++    private void pullOpenOnABarAt(
++            int gravity, View bar, android.widget.ImageView icon, float... progressFrames) {
+         GradientDrawable barBackground = new GradientDrawable();
+         barBackground.setColor(0xFF123456);
+         barBackground.setCornerRadius(px(12));
+         bar.setBackground(barBackground);
+-        content().addView(bar, new FrameLayout.LayoutParams(px(280), px(48), Gravity.BOTTOM));
++        content().addView(bar, new FrameLayout.LayoutParams(px(280), px(48), gravity));
+         if (icon.getDrawable() == null) icon.setImageDrawable(new ColorDrawable(0xFFFF0000));
+         content().addView(icon, new FrameLayout.LayoutParams(px(24), px(24), Gravity.BOTTOM));
+         Runnable placeIcon =
+@@ -2410,7 +2418,7 @@ public class BareVerticalTabsDrawerUnitTest {
+     }
+ 
+     @Test
+-    public void testClosingMorphTextIsOnTheRealGlyphsForTheLastFrameBeforeTheHandoff() {
++    public void testClosingMorphTextIsOnThePillCentreAndTheRealBaselineForTheLastFrameBeforeTheHandoff() {
+         setAddressBarOnTop(false);
+         BareTabsStyle.setStyle(BareTabsStyle.SHEET);
+         TextView bar = barWithInsetText();
+@@ -2424,10 +2432,11 @@ public class BareVerticalTabsDrawerUnitTest {
+             mDrawer.applyProgressForTesting(progress);
+         }
+         assertEquals(View.VISIBLE, copy.getVisibility());
+-        // The pill's text starts 10px in and the real glyphs 30px, so there is a shift to make.
+-        assertTrue("shift " + copy.getTranslationX(), copy.getTranslationX() > 15f);
++        // The real glyphs start 30px in and the pill's text is centred, so the text is not
++        // moved to them: no shift sideways, and the baseline is the real one.
++        assertEquals("shift", 0f, copy.getTranslationX(), 0.001f);
+         float[] before = glyphOrigin(copy);
+-        assertEquals("x before the hand-off", real[0], before[0], 1f);
++        assertEquals("centre before the hand-off", pillCentreX(), textCentreX(copy), 1f);
+         assertEquals("baseline before the hand-off", real[1], before[1], 1f);
+ 
+         // The hand-off's first frame does not move the glyphs.
+@@ -2436,49 +2445,12 @@ public class BareVerticalTabsDrawerUnitTest {
+         float[] after = glyphOrigin(copy);
+         assertEquals("x across the hand-off", before[0], after[0], 1f);
+         assertEquals("baseline across the hand-off", before[1], after[1], 1f);
+-        assertEquals(real[0], after[0], 1f);
++        assertEquals(pillCentreX(), textCentreX(copy), 1f);
+         assertEquals(real[1], after[1], 1f);
+     }
+ 
+     @Test
+-    public void testClosingMorphTextShiftFadesOutAsThePillTakesItsOwnShape() {
+-        setAddressBarOnTop(false);
+-        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
+-        TextView bar = barWithInsetText();
+-        pullOpenOnABar(bar, keptStatusIcon(), 0.004f, 0.2f, 0.45f);
+-        startTheClose();
+-        TextView copy = (TextView) findTag("morph_from_text");
+-        TextView origin = (TextView) findTag("sheet_pill_origin");
+-        assertNotNull(copy);
+-        assertNotNull(origin);
+-
+-        // Near the top the bar text is already the label, which is the view that carries the shift.
+-        mDrawer.applyProgressForTesting(0.4f);
+-        float nearTheTop = Math.abs(origin.getTranslationX());
+-        mDrawer.applyProgressForTesting(0.25f);
+-        float aQuarter = Math.abs(copy.getTranslationX());
+-        mDrawer.applyProgressForTesting(0.1f);
+-        float aTenth = Math.abs(copy.getTranslationX());
+-        mDrawer.applyProgressForTesting(0.002f);
+-        float onTheBar = Math.abs(copy.getTranslationX());
+-
+-        // The glyphs sit 30px inside the real view and 10px inside the pill, so the shift at the
+-        // bar rect is the whole 20px, to a hundredth of a pixel: the gap between where the pill's
+-        // text is laid out and where the real glyphs are, with nothing left in it of the shift
+-        // the frames before set. It grows as the pill comes down, and is all but gone where the
+-        // pill is the small pill.
+-        float gap = bar.getPaddingLeft() - ((View) copy.getParent()).getLeft() - copy.getLeft();
+-        assertTrue("gap " + gap, gap > 15f);
+-        assertEquals("shift on the bar", gap, onTheBar, 0.01f);
+-        assertTrue("shift " + aTenth + " vs " + onTheBar, aTenth < onTheBar);
+-        assertTrue("shift " + aQuarter + " vs " + aTenth, aQuarter < aTenth);
+-        assertTrue(
+-                "shift near the top " + nearTheTop + " vs " + onTheBar,
+-                nearTheTop < 0.25f * onTheBar);
+-    }
+-
+-    @Test
+-    public void testClosingMorphTextShiftOnTheBarIsTheHandoffAlignment() {
++    public void testClosingMorphTextIsNeverShiftedSideways() {
+         setAddressBarOnTop(false);
+         BareTabsStyle.setStyle(BareTabsStyle.SHEET);
+         TextView bar = barWithInsetText();
+@@ -2489,21 +2461,18 @@ public class BareVerticalTabsDrawerUnitTest {
+ 
+         for (float progress : CLOSE_TRAVEL) {
+             mDrawer.applyProgressForTesting(progress);
++            assertEquals("shift at " + progress, 0f, copy.getTranslationX(), 0.001f);
+         }
+-        float lastFrame = copy.getTranslationX();
+-        assertTrue("shift " + lastFrame, lastFrame > 15f);
+ 
+-        // The hand-off frame aligns the same text, from the same two measures. It does not move
+-        // the text by anything more than the little the morph's ease still took off.
++        // Neither the hand-off frame nor a fade frame moves the text sideways.
+         mDrawer.endAnimationForTesting();
+-        assertEquals(lastFrame, copy.getTranslationX(), 0.05f);
+-
+-        // Nor does a fade frame, which measures the live bar again.
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+         mDrawer.revealCloseHandoffForTesting();
+         mDrawer.setCloseHandoffFadeForTesting(0.5f);
+-        assertEquals(lastFrame, copy.getTranslationX(), 0.05f);
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+     }
+ 
++
+     /**
+      * A status view that does what the real one does to the location bar around it: the bar takes
+      * the icon starting padding on its start side while this view is not visible, and none while
+@@ -2575,26 +2544,23 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+         assertEquals(View.INVISIBLE, bar.getVisibility());
+ 
+-        // The pill's text sits where the resting glyphs are: the 30px inset of the real view
+-        // against the 10px of the pill's own, with nothing of the open padding in it.
+-        float gap = resting - ((View) copy.getParent()).getLeft() - copy.getLeft();
+-        assertTrue("gap " + gap, gap > 15f);
+-        float lastFrame = copy.getTranslationX();
+-        assertEquals("shift on the bar", gap, Math.abs(lastFrame), 0.05f);
++        // The pill's text is centred on the pill and is not moved sideways to follow the glyphs of
++        // the real bar, so the open padding is in none of it.
++        assertEquals("shift on the bar", 0f, copy.getTranslationX(), 0.001f);
+ 
+-        // Nothing the hand-off does moves the real bar, so nothing moves the text it follows.
++        // Nothing the hand-off does moves the real bar, and nothing moves the pill's text.
+         mDrawer.endAnimationForTesting();
+         assertEquals(resting, bar.getPaddingLeft());
+-        assertEquals(lastFrame, copy.getTranslationX(), 0.05f);
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+         mDrawer.revealCloseHandoffForTesting();
+         assertEquals(View.VISIBLE, status.getVisibility());
+         assertEquals(1f, status.getAlpha(), 0f);
+         assertEquals(resting, bar.getPaddingLeft());
+-        assertEquals(lastFrame, copy.getTranslationX(), 0.05f);
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+         for (float fade : new float[] {0.25f, 0.5f}) {
+             mDrawer.setCloseHandoffFadeForTesting(fade);
+             assertEquals("padding at fade " + fade, resting, bar.getPaddingLeft());
+-            assertEquals("shift at fade " + fade, lastFrame, copy.getTranslationX(), 0.05f);
++            assertEquals("shift at fade " + fade, 0f, copy.getTranslationX(), 0.001f);
+         }
+     }
+ 
+@@ -2655,7 +2621,7 @@ public class BareVerticalTabsDrawerUnitTest {
+     }
+ 
+     @Test
+-    public void testClosingMorphTextKeepsTheRealUrlInsetAndWidthBeforeTheHandoff() {
++    public void testClosingMorphTextIsCentredOnThePillAndKeepsTheRealBaselineBeforeTheHandoff() {
+         setAddressBarOnTop(false);
+         BareTabsStyle.setStyle(BareTabsStyle.SHEET);
+         FrameLayout bar = new FrameLayout(mActivity);
+@@ -2685,23 +2651,24 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+         assertEquals(View.VISIBLE, copy.getVisibility());
+         float[] before = glyphOrigin(copy);
+-        assertEquals("x before the hand-off", real[0], before[0], 1f);
+         assertEquals("baseline before the hand-off", real[1], before[1], 1f);
+-        // The inset comes from the pill's own padding, not from a shift that happens to cancel it.
+-        assertEquals(0f, copy.getTranslationX(), 1f);
+-        // And the text has the width the real url text has, so it ellipsizes where that does.
+-        int copyWidth = copy.getWidth() - copy.getCompoundPaddingLeft() - copy.getCompoundPaddingRight();
+-        int urlWidth = url.getWidth() - url.getCompoundPaddingLeft() - url.getCompoundPaddingRight();
+-        assertEquals(urlWidth, copyWidth, 1);
++        // The pill's text is centred on the pill, with no inset taken from the real url view and
++        // no shift to make up for one.
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
++        assertEquals(pillCentreX(), textCentreX(copy), 1f);
++        // It fills the room between the pill's insets, so nothing clips it at the start.
++        View stack = (View) copy.getParent();
++        assertEquals(stack.getWidth(), copy.getWidth());
++        assertFalse(((ViewGroup) stack).getClipChildren());
+ 
+         mDrawer.endAnimationForTesting();
+         float[] after = glyphOrigin(copy);
+         assertEquals("x across the hand-off", before[0], after[0], 1f);
+         assertEquals("baseline across the hand-off", before[1], after[1], 1f);
+-        int handoffWidth = copy.getWidth() - copy.getCompoundPaddingLeft() - copy.getCompoundPaddingRight();
+-        assertEquals(urlWidth, handoffWidth, 1);
++        assertEquals(pillCentreX(), textCentreX(copy), 1f);
+     }
+ 
++
+     @Test
+     public void testOpeningMorphTextIsNotShiftedTowardsTheRealGlyphs() {
+         setAddressBarOnTop(false);
+@@ -2732,7 +2699,7 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertNotNull(origin);
+ 
+         mDrawer.applyProgressForTesting(0.1f);
+-        assertNotEquals(0f, copy.getTranslationX(), 0.5f);
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+ 
+         // A drag that reverses is an open again: the text has no shift of the close left on it.
+         mDrawer.applyProgressForTesting(0.2f);
+@@ -2754,7 +2721,7 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertNotNull(copy);
+         assertNotNull(origin);
+         mDrawer.applyProgressForTesting(0.1f);
+-        assertNotEquals(0f, copy.getTranslationX(), 0.5f);
++        assertEquals(0f, copy.getTranslationX(), 0.001f);
+ 
+         mDrawer.open();
+         mDrawer.finishAnimationForTesting();
+@@ -3422,6 +3389,142 @@ public class BareVerticalTabsDrawerUnitTest {
+         return findTag("sheet_origin_pill");
+     }
+ 
++    /**
++     * Screen x of the middle of the glyphs of a text view that is centred in its box. A single
++     * line is laid out very wide and centred by the view's scroll, which a test that draws
++     * nothing never sets, so the middle of the box is the middle of the glyphs.
++     */
++    private static float textCentreX(TextView text) {
++        assertEquals(
++                "text is centred",
++                Gravity.CENTER_HORIZONTAL,
++                text.getGravity() & Gravity.HORIZONTAL_GRAVITY_MASK);
++        int[] at = new int[2];
++        text.getLocationOnScreen(at);
++        return at[0] + text.getWidth() / 2f;
++    }
++
++    private float pillCentreX() {
++        View pill = originPill();
++        int[] at = new int[2];
++        pill.getLocationOnScreen(at);
++        return at[0] + pill.getWidth() / 2f;
++    }
++
++    /** One frame of the pull, laid out the way {@link #pullOpenOnABarAt} lays its frames out. */
++    private void pullFrame(float progress) {
++        View root = (View) findTag("sheet_actions").getParent().getParent();
++        int range = root.getHeight() - sheetGap();
++        mDrawer.updateToolbarPull(range * progress);
++        content().layout(0, 0, px(400), px(800));
++        layoutOverlay(root, px(400), px(800));
++    }
++
++    /**
++     * The pill's text is on the centre it had at the start of the morph, is centred on the pill,
++     * is not moved sideways, and has a box that nothing clips: the stack it sits in does not clip
++     * its children, spans the text view's width, and is centred on the pill, whatever the icons
++     * in the row take at its start.
++     */
++    private void assertTextOnTheCentre(String at, float centre) {
++        View pill = originPill();
++        TextView copy = (TextView) findTag("morph_from_text");
++        TextView origin = (TextView) findTag("sheet_pill_origin");
++        View stack = (View) origin.getParent();
++        assertFalse("stack clips " + at, ((ViewGroup) stack).getClipChildren());
++        int[] stackAt = new int[2];
++        stack.getLocationOnScreen(stackAt);
++        assertEquals(
++                "stack centre " + at, pillCentreX(), stackAt[0] + stack.getWidth() / 2f, 1f);
++        int shown = 0;
++        for (TextView text : new TextView[] {copy, origin}) {
++            if (text.getVisibility() != View.VISIBLE || text.getLayout() == null) continue;
++            shown++;
++            assertEquals("shift " + at, 0f, text.getTranslationX(), 0.001f);
++            assertEquals("width " + at, stack.getWidth(), text.getWidth());
++            assertEquals("centre " + at, centre, textCentreX(text), 1f);
++            assertEquals("pill centre " + at, pillCentreX(), textCentreX(text), 1f);
++            int style =
++                    text.getTypeface() == null
++                            ? android.graphics.Typeface.NORMAL
++                            : text.getTypeface().getStyle();
++            assertEquals("weight " + at, android.graphics.Typeface.NORMAL, style);
++        }
++        assertTrue("a text is shown " + at, shown > 0);
++        assertTrue("pill is shown " + at, pill.getWidth() > 0);
++    }
++
++    @Test
++    public void testMorphTextKeepsOneCentreXAndNothingClipsItOnTheWayUpAndDown() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        TextView bar = barWithInsetText();
++        bar.setText("noai.duckduckgo.com");
++        bar.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.CENTER_VERTICAL);
++        // A bar centred on the panel, as the bottom address bar is: the pill's centre is the
++        // screen's centre from the bar to the sheet.
++        pullOpenOnABarAt(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, bar, keptStatusIcon(), 0.004f);
++        float centre = pillCentreX();
++        assertEquals(px(200), centre, 1f);
++        assertTextOnTheCentre("on the bar", centre);
++
++        for (float progress : new float[] {0.01f, 0.05f, 0.1f, 0.2f, 0.3f, 0.45f}) {
++            pullFrame(progress);
++            assertTextOnTheCentre("opening " + progress, centre);
++        }
++        startTheClose();
++        for (float progress : new float[] {0.4f, 0.25f, 0.1f, 0.04f, 0.002f}) {
++            mDrawer.applyProgressForTesting(progress);
++            assertTextOnTheCentre("closing " + progress, centre);
++        }
++        mDrawer.endAnimationForTesting();
++        assertTextOnTheCentre("hand-off", centre);
++        mDrawer.revealCloseHandoffForTesting();
++        for (float fade : new float[] {0.3f, 0.7f}) {
++            mDrawer.setCloseHandoffFadeForTesting(fade);
++            assertTextOnTheCentre("fade " + fade, centre);
++        }
++    }
++
++    @Test
++    public void testSheetPillTextStaysCentredWhenTheLockAndFaviconAreInTheRow() {
++        setAddressBarOnTop(false);
++        BareTabsStyle.setStyle(BareTabsStyle.SHEET);
++        TextView bar = barWithInsetText();
++        bar.setText("noai.duckduckgo.com");
++        bar.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.CENTER_VERTICAL);
++        pullOpenOnABarAt(
++                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, bar, keptStatusIcon(), 0.004f, 0.2f, 0.45f);
++        float centre = pillCentreX();
++        mDrawer.open();
++        mDrawer.finishAnimationForTesting();
++        float settled = mDrawer.progressForTesting();
++        assertTrue("open " + settled, settled > 0.3f);
++        View root = (View) findTag("sheet_actions").getParent().getParent();
++        content().layout(0, 0, px(400), px(800));
++        layoutOverlay(root, px(400), px(800));
++        assertTextOnTheCentre("settled, no icons", centre);
++
++        mDrawer.showPillIconsForTesting();
++        mDrawer.applyProgressForTesting(settled);
++        mDrawer.showPillIconsForTesting();
++        content().layout(0, 0, px(400), px(800));
++        layoutOverlay(root, px(400), px(800));
++        View lock = findTag("sheet_pill_lock");
++        View icon = findTag("sheet_pill_icon");
++        assertEquals(View.VISIBLE, lock.getVisibility());
++        assertEquals(View.VISIBLE, icon.getVisibility());
++        // The text is where it was without the icons, and the icons are beside it, not under it.
++        assertTextOnTheCentre("settled, icons in the row", centre);
++        TextView origin = (TextView) findTag("sheet_pill_origin");
++        View stack = (View) origin.getParent();
++        assertTrue(lock.getRight() <= icon.getLeft());
++        assertTrue(icon.getRight() <= stack.getLeft());
++        // The same room is taken at the end of the row, so the text box is symmetric.
++        View pill = originPill();
++        assertEquals(stack.getLeft(), pill.getWidth() - stack.getRight(), 1);
++    }
++
+     private int countTag(String tag) {
+         return countTag(content(), tag);
+     }
