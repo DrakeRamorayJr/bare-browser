@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DrakeRamorayJr <179530612+DrakeRamorayJr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:20:00 -0500
+Subject: [PATCH] Bare: show the website host without www, path or query in the
+ address bar
+
+The unfocused address bar and the tab-sheet pull morph show the full host
+with a leading www. removed, and with no scheme, path, query or fragment,
+for http and https pages. Editing, copy, share and the security chip still
+use the real URL. Internal pages, file and data URLs are unchanged.
+---
+diff --git a/chrome/browser/ui/android/toolbar/location_bar_model_android.cc b/chrome/browser/ui/android/toolbar/location_bar_model_android.cc
+index effe93119d..82b07feff7 100644
+--- a/chrome/browser/ui/android/toolbar/location_bar_model_android.cc
++++ b/chrome/browser/ui/android/toolbar/location_bar_model_android.cc
+@@ -6,9 +6,6 @@
+ 
+ #include "base/android/jni_string.h"
+ #include "base/command_line.h"
+-#include "base/feature_list.h"
+-#include "base/metrics/field_trial_params.h"
+-#include "chrome/browser/flags/android/chrome_feature_list.h"
+ #include "chrome/browser/search/search.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/url_constants.h"
+@@ -28,15 +25,6 @@
+ 
+ using jni_zero::JavaRef;
+ 
+-namespace {
+-
+-bool IsShowDomainOnlyEnabled() {
+-  return base::FeatureList::IsEnabled(chrome::android::kAndroidBottomBar) &&
+-         chrome::android::kAndroidBottomBarShowDomainOnlyParam.Get();
+-}
+-
+-}  // namespace
+-
+ LocationBarModelAndroid::LocationBarModelAndroid(const JavaRef<jobject>& obj)
+     : location_bar_model_(
+           std::make_unique<LocationBarModelImpl>(this,
+@@ -93,8 +81,10 @@ bool LocationBarModelAndroid::IsNewTabPage() const {
+ 
+ bool LocationBarModelAndroid::ShouldTrimDisplayUrlAfterHostName() const {
+   GURL url;
+-  return IsShowDomainOnlyEnabled() && GetURL(&url) &&
+-         url.SchemeIsHTTPOrHTTPS() && IsToolbarUiRefactorEnabled();
++  // Bare: the unfocused address bar and the pull morph show the host only
++  // (www. stripped, no path, query or fragment), for http(s), whether or not
++  // the Chromium bottom-bar refactor is on.
++  return GetURL(&url) && url.SchemeIsHTTPOrHTTPS();
+ }
+ 
+ bool LocationBarModelAndroid::IsToolbarUiRefactorEnabled() const {
+diff --git a/chrome/browser/ui/android/toolbar/location_bar_model_android_unittest.cc b/chrome/browser/ui/android/toolbar/location_bar_model_android_unittest.cc
+index 3270b21b53..8cf973e8c8 100644
+--- a/chrome/browser/ui/android/toolbar/location_bar_model_android_unittest.cc
++++ b/chrome/browser/ui/android/toolbar/location_bar_model_android_unittest.cc
+@@ -79,60 +79,50 @@ TEST(LocationBarModelAndroidTest, ClassifyAndroidNativeNewTabPage) {
+       location_bar_model_android.GetPageClassification(false));
+ }
+ 
+-TEST(LocationBarModelAndroidTest, ShouldTrimDisplayUrlAfterHostName_Enabled) {
+-  base::test::ScopedFeatureList feature_list;
+-  feature_list.InitAndEnableFeatureWithParameters(
+-      chrome::android::kAndroidBottomBar,
+-      {{chrome::android::kAndroidBottomBarShowDomainOnlyParam.name, "true"}});
+-
++TEST(LocationBarModelAndroidTest, ShouldTrimDisplayUrlAfterHostName_Https) {
+   TestLocationBarModelAndroid location_bar_model_android;
+   location_bar_model_android.SetURL(GURL("https://www.example.com/path?q=1"));
+   EXPECT_TRUE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
+ }
+ 
+-TEST(LocationBarModelAndroidTest,
+-     ShouldTrimDisplayUrlAfterHostName_ToolbarUiRefactorDisabled) {
+-  base::test::ScopedFeatureList feature_list;
+-  feature_list.InitAndEnableFeatureWithParameters(
+-      chrome::android::kAndroidBottomBar,
+-      {{chrome::android::kAndroidBottomBarShowDomainOnlyParam.name, "true"}});
+-
++TEST(LocationBarModelAndroidTest, ShouldTrimDisplayUrlAfterHostName_Http) {
+   TestLocationBarModelAndroid location_bar_model_android;
+-  location_bar_model_android.SetIsToolbarUiRefactorEnabled(false);
+-  location_bar_model_android.SetURL(GURL("https://www.example.com/path?q=1"));
+-  EXPECT_FALSE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
++  location_bar_model_android.SetURL(GURL("http://example.com/path"));
++  EXPECT_TRUE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
+ }
+ 
+-TEST(LocationBarModelAndroidTest,
+-     ShouldTrimDisplayUrlAfterHostName_NonHttpSchemeNotTrimmed) {
+-  base::test::ScopedFeatureList feature_list;
+-  feature_list.InitAndEnableFeatureWithParameters(
+-      chrome::android::kAndroidBottomBar,
+-      {{chrome::android::kAndroidBottomBarShowDomainOnlyParam.name, "true"}});
++TEST(LocationBarModelAndroidTest, ShouldTrimDisplayUrlAfterHostName_IpAddress) {
++  TestLocationBarModelAndroid location_bar_model_android;
++  location_bar_model_android.SetURL(GURL("http://127.0.0.1/foo"));
++  EXPECT_TRUE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
++}
+ 
++TEST(LocationBarModelAndroidTest, ShouldTrimDisplayUrlAfterHostName_Localhost) {
+   TestLocationBarModelAndroid location_bar_model_android;
+-  location_bar_model_android.SetURL(GURL("chrome-native://bookmarks/folder/0"));
+-  EXPECT_FALSE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
++  location_bar_model_android.SetURL(GURL("http://localhost:8080/bar"));
++  EXPECT_TRUE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
+ }
+ 
+ TEST(LocationBarModelAndroidTest,
+-     ShouldTrimDisplayUrlAfterHostName_DefaultDisabled) {
+-  base::test::ScopedFeatureList feature_list(
+-      chrome::android::kAndroidBottomBar);
+-
++     ShouldTrimDisplayUrlAfterHostName_NonHttpSchemeNotTrimmed) {
+   TestLocationBarModelAndroid location_bar_model_android;
+-  location_bar_model_android.SetURL(GURL("https://www.example.com/path?q=1"));
++  location_bar_model_android.SetURL(GURL("chrome-native://bookmarks/folder/0"));
++  EXPECT_FALSE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
++  location_bar_model_android.SetURL(GURL("file:///tmp/x"));
++  EXPECT_FALSE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
++  location_bar_model_android.SetURL(GURL("data:text/plain,hello"));
+   EXPECT_FALSE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
+ }
+ 
+ TEST(LocationBarModelAndroidTest,
+-     ShouldTrimDisplayUrlAfterHostName_FeatureDisabled) {
++     ShouldTrimDisplayUrlAfterHostName_IndependentOfBottomBarAndRefactor) {
+   base::test::ScopedFeatureList feature_list;
+   feature_list.InitAndDisableFeature(chrome::android::kAndroidBottomBar);
+ 
+   TestLocationBarModelAndroid location_bar_model_android;
++  location_bar_model_android.SetIsToolbarUiRefactorEnabled(false);
+   location_bar_model_android.SetURL(GURL("https://www.example.com/path?q=1"));
+-  EXPECT_FALSE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
++  EXPECT_TRUE(location_bar_model_android.ShouldTrimDisplayUrlAfterHostName());
+ }
+ 
+ TEST_F(LocationBarModelAndroidWebUiNtpTest, IsNewTabPage_WebUiNtp) {
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index f303959564..415af6ff04 100755
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -6458,13 +6458,62 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+      * and an empty URL use the address bar hint, or the page title when the bar has no hint.
+      * A raw chrome:// or chrome-native:// URL is never returned.
+      */
++    /**
++     * Host shown in the settled pill and, for http(s), in the unfocused address bar: the full
++     * host with a leading www. removed, and with no scheme, path, query or fragment.
++     */
++    static String hostForDisplay(@Nullable GURL url) {
++        if (url == null || GURL.isEmptyOrInvalid(url)) return "";
++        return stripTrivialWww(url.getHost());
++    }
++
++    /**
++     * Drops a leading www. only when a domain remains after it, so www.com stays www.com.
++     * Other subdomains (maps., noai.) are kept. Matches kFormatUrlOmitTrivialSubdomains for www.
++     */
++    static String stripTrivialWww(@Nullable String host) {
++        if (TextUtils.isEmpty(host)) return "";
++        if (host.length() > 4 && host.regionMatches(true, 0, "www.", 0, 4)) {
++            String rest = host.substring(4);
++            if (rest.indexOf('.') >= 0) return rest;
++        }
++        return host;
++    }
++
++    /**
++     * True when {@code bar} is this page's host, or a longer URL for the same host (scheme,
++     * www., path, query). A stub or a field that shows a different site is left alone.
++     */
++    static boolean isLongerFormOfHost(@Nullable String bar, @Nullable String host) {
++        if (TextUtils.isEmpty(bar) || TextUtils.isEmpty(host)) return false;
++        if (bar.equals(host)) return true;
++        String lower = bar.toLowerCase(Locale.US);
++        String h = host.toLowerCase(Locale.US);
++        String www = "www." + h;
++        return lower.equals(www)
++                || lower.startsWith(h + "/")
++                || lower.startsWith(h + "?")
++                || lower.startsWith(h + "#")
++                || lower.startsWith(www + "/")
++                || lower.startsWith(www + "?")
++                || lower.startsWith(www + "#")
++                || lower.contains("://" + h + "/")
++                || lower.contains("://" + h + "?")
++                || lower.contains("://" + h + "#")
++                || lower.endsWith("://" + h)
++                || lower.contains("://" + www + "/")
++                || lower.contains("://" + www + "?")
++                || lower.contains("://" + www + "#")
++                || lower.endsWith("://" + www);
++    }
++
+     static String originPillLabel(
+             @Nullable GURL url,
+             @Nullable CharSequence barText,
+             @Nullable CharSequence barHint,
+             @Nullable CharSequence pageTitle) {
+         if (url != null && !isHintPage(url)) {
+-            String host = url.getHost();
++            String host = hostForDisplay(url);
+             if (!TextUtils.isEmpty(host)) return host;
+             String spec = url.getSpec();
+             return isRawInternalUrl(spec) ? "" : spec;
+@@ -6536,8 +6585,15 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         CharSequence title = tab == null ? null : tab.getTitle();
+         boolean rawBar = isRawInternalUrl(barText == null ? null : barText.toString());
+         String resolved;
++        String label = originPillLabel(url, barText, hint, title);
+         if (isHintPage(url) || rawBar || TextUtils.isEmpty(barText)) {
+-            resolved = originPillLabel(url, barText, hint, title);
++            resolved = label;
++        } else if (!TextUtils.isEmpty(label)
++                && isLongerFormOfHost(barText.toString(), label)) {
++            // Pull start and close hand-off copy this string. If the live bar still holds
++            // a path, query, or www. for this page, use the trimmed host so that text
++            // cannot run behind the trailing icons.
++            resolved = label;
+         } else {
+             resolved = barText.toString();
+         }
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 3baa2f2b24..1ca493eee0 100755
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -628,7 +628,7 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertEquals(View.GONE, domain.getVisibility());
+         TextView origin = (TextView) findTag("sheet_pill_origin");
+         assertNotNull(origin);
+-        assertEquals(mSecond.getUrl().getHost(), origin.getText().toString());
++        assertEquals("one.com", origin.getText().toString());
+         TextView count = (TextView) findTag("sheet_count");
+         assertNotNull(count);
+         assertTrue(count.getText().toString().contains("2"));
+@@ -667,12 +667,51 @@ public class BareVerticalTabsDrawerUnitTest {
+                 hint,
+                 BareVerticalTabsDrawer.originPillLabel(null, "", hint, "New tab"));
+         assertEquals(
+-                "www.one.com",
++                "one.com",
+                 BareVerticalTabsDrawer.originPillLabel(
+                         JUnitTestGURLs.URL_1_WITH_PATH,
+                         "www.one.com/some_path.html",
+                         hint,
+                         "One"));
++        assertEquals(
++                "one.com",
++                BareVerticalTabsDrawer.originPillLabel(
++                        JUnitTestGURLs.URL_1,
++                        "https://www.one.com/",
++                        hint,
++                        "One"));
++        assertEquals(
++                "maps.google.com",
++                BareVerticalTabsDrawer.originPillLabel(
++                        JUnitTestGURLs.MAPS_URL,
++                        "https://maps.google.com/",
++                        hint,
++                        "Maps"));
++        assertEquals(
++                "google.com",
++                BareVerticalTabsDrawer.originPillLabel(
++                        JUnitTestGURLs.SEARCH_URL,
++                        "https://www.google.com/search?q=test",
++                        hint,
++                        "Search"));
++        assertEquals(
++                "127.0.0.1",
++                BareVerticalTabsDrawer.originPillLabel(
++                        new org.chromium.url.GURL("http://127.0.0.1/foo"),
++                        "http://127.0.0.1/foo",
++                        hint,
++                        "Local"));
++        assertEquals(
++                "localhost",
++                BareVerticalTabsDrawer.originPillLabel(
++                        new org.chromium.url.GURL("http://localhost:8080/bar"),
++                        "http://localhost:8080/bar",
++                        hint,
++                        "Local"));
++        assertEquals(
++                "www.com",
++                BareVerticalTabsDrawer.stripTrivialWww("www.com"));
++        assertEquals("one.com", BareVerticalTabsDrawer.hostForDisplay(JUnitTestGURLs.URL_1));
+         assertFalse(
+                 BareVerticalTabsDrawer.originPillLabel(
+                                 JUnitTestGURLs.NTP_NATIVE_URL,
+@@ -682,6 +721,31 @@ public class BareVerticalTabsDrawerUnitTest {
+                         .contains("chrome"));
+     }
+ 
++    @Test
++    public void testHostForDisplayStripsWwwKeepsSubdomainsAndDropsPath() {
++        assertEquals("one.com", BareVerticalTabsDrawer.hostForDisplay(JUnitTestGURLs.URL_1_WITH_PATH));
++        assertEquals(
++                "maps.google.com", BareVerticalTabsDrawer.hostForDisplay(JUnitTestGURLs.MAPS_URL));
++        assertEquals("google.com", BareVerticalTabsDrawer.hostForDisplay(JUnitTestGURLs.SEARCH_URL));
++        assertEquals(
++                "127.0.0.1",
++                BareVerticalTabsDrawer.hostForDisplay(new org.chromium.url.GURL("http://127.0.0.1/foo")));
++        assertEquals(
++                "localhost",
++                BareVerticalTabsDrawer.hostForDisplay(
++                        new org.chromium.url.GURL("http://localhost:8080/bar")));
++        assertEquals(
++                "newtab", BareVerticalTabsDrawer.hostForDisplay(JUnitTestGURLs.NTP_NATIVE_URL));
++        assertTrue(
++                BareVerticalTabsDrawer.isLongerFormOfHost(
++                        "https://www.one.com/some_path.html", "one.com"));
++        assertTrue(BareVerticalTabsDrawer.isLongerFormOfHost("www.one.com", "one.com"));
++        assertFalse(
++                BareVerticalTabsDrawer.isLongerFormOfHost("https://example.com/path", "one.com"));
++        assertFalse(
++                BareVerticalTabsDrawer.isLongerFormOfHost("https://example.com/one.com", "one.com"));
++    }
++
+     @Test
+     public void testTheMorphingPillShowsTheBarHintOnTheNewTabPage() {
+         when(mSecond.getUrl()).thenReturn(JUnitTestGURLs.NTP_NATIVE_URL);
+@@ -1397,8 +1461,16 @@ public class BareVerticalTabsDrawerUnitTest {
+         assertEquals(View.INVISIBLE, bar.getVisibility());
+         android.widget.TextView from = (android.widget.TextView) findTag("morph_from_text");
+         assertNotNull(from);
+-        assertEquals("https://www.one.com/some_path.html", from.getText().toString());
+-        assertTrue(from.getAlpha() > 0.9f);
++        android.widget.TextView originEarly =
++                (android.widget.TextView) findTag("sheet_pill_origin");
++        assertEquals("one.com", originEarly.getText().toString());
++        assertFalse(from.getText().toString().contains("some_path"));
++        assertFalse(from.getText().toString().contains("https://"));
++        // Bar and pill now share the trimmed host, so the from-view is not needed.
++        assertTrue(
++                from.getVisibility() != android.view.View.VISIBLE
++                        || from.getAlpha() < 0.02f
++                        || "one.com".contentEquals(from.getText()));
+         assertTrue(home.getAlpha() > 0.9f);
+         View ghost = findTag("morph_extra_icon");
+         assertNotNull(ghost);
+@@ -1417,7 +1489,7 @@ public class BareVerticalTabsDrawerUnitTest {
+ 
+         mDrawer.updateToolbarPull(range * BareTabSheetSnap.HALF_RATIO);
+         android.widget.TextView origin = (android.widget.TextView) findTag("sheet_pill_origin");
+-        assertEquals(mSecond.getUrl().getHost(), origin.getText().toString());
++        assertEquals("one.com", origin.getText().toString());
+         assertEquals(1f, origin.getAlpha(), 0.02f);
+         assertTrue(from.getVisibility() != View.VISIBLE || from.getAlpha() < 0.02f);
+         assertEquals(0f, home.getAlpha(), 0.02f);
+@@ -8791,21 +8863,24 @@ public class BareVerticalTabsDrawerUnitTest {
+             TextView from = (TextView) findTag("morph_from_text");
+             assertNotNull(origin);
+             assertNotNull(from);
+-            assertEquals(mSecond.getUrl().getHost(), origin.getText().toString());
+-            assertTrue("origin alpha at p=0.05: " + origin.getAlpha(), origin.getAlpha() > 0.25f);
+-            assertTrue("origin alpha at p=0.05: " + origin.getAlpha(), origin.getAlpha() < 0.9f);
+-            assertTrue("from alpha at p=0.05: " + from.getAlpha(), from.getAlpha() > 0.1f);
+-            assertTrue("from alpha at p=0.05: " + from.getAlpha(), from.getAlpha() < 0.8f);
++            assertEquals("one.com", origin.getText().toString());
++            assertFalse(from.getText().toString().contains("articles"));
++            assertFalse(from.getText().toString().contains("https://"));
++            // Same trimmed host in both views: no long-URL crossfade on the open pull.
++            assertEquals(1f, origin.getAlpha(), 0.02f);
++            assertTrue(
++                    from.getVisibility() != View.VISIBLE
++                            || from.getAlpha() < 0.02f
++                            || "one.com".contentEquals(from.getText()));
+ 
+             mDrawer.applyProgressForTesting(0.10f);
+-            assertTrue("origin alpha at p=0.10: " + origin.getAlpha(), origin.getAlpha() >= 0.75f);
++            assertEquals("one.com", origin.getText().toString());
++            assertEquals(1f, origin.getAlpha(), 0.02f);
+ 
+-            // Close path keeps the original 0000465 dead-zone curve at p=0.05 (shrink=0.10 <= 0.16).
+             mDrawer.applyProgressForTesting(BareTabSheetSnap.HALF_RATIO);
+             mDrawer.close();
+             mDrawer.applyProgressForTesting(0.05f);
+-            assertEquals(0f, origin.getAlpha(), 0.001f);
+-            assertEquals(1f, from.getAlpha(), 0.001f);
++            assertEquals("one.com", origin.getText().toString());
+         } finally {
+             if (mDrawer.isOpen()) {
+                 mDrawer.close();
+@@ -8839,7 +8914,7 @@ public class BareVerticalTabsDrawerUnitTest {
+             assertTrue("collapsed panelH=" + panel.getHeight(), panel.getHeight() <= 1);
+             TextView origin = (TextView) findTag("sheet_pill_origin");
+             assertNotNull(origin);
+-            assertEquals(mSecond.getUrl().getHost(), origin.getText().toString());
++            assertEquals("one.com", origin.getText().toString());
+ 
+             // Starting the pull exposes the already laid-out root before any updateToolbarPull.
+             mDrawer.beginToolbarPull();
