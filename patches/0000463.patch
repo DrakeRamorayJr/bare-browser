@@ -1,0 +1,114 @@
+diff --git a/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java b/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java
+index 45fc25f603..55b11c1eea 100644
+--- a/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java
++++ b/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java
+@@ -168,9 +168,6 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+ 
+     private int mTotalHeight = INVALID_HEIGHT;
+     private int mTotalMinHeight = INVALID_HEIGHT;
+-    // Pixels of a scrollable layer that stay on screen. The pill uses this so the bar
+-    // shrinks instead of leaving. Zero is the usual full scroll-off.
+-    private int mRetainedScrollOffHeight;
+ 
+     private @Nullable BrowserControlsOffsetTagsInfo mOffsetTagsInfo;
+ 
+@@ -307,30 +304,11 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+                 || mBrowserControlsState == BrowserControlsState.SHOWN;
+     }
+ 
+-    /**
+-     * Keep {@code px} of the scrollable bottom controls on screen. The next layer update passes
+-     * that into {@link BrowserControlsSizer#setBottomControlsHeight}. Unchanged values do nothing.
+-     */
+-    public void setRetainedScrollOffHeight(int px) {
+-        int next = Math.max(0, px);
+-        if (mRetainedScrollOffHeight == next) return;
+-        mRetainedScrollOffHeight = next;
+-        requestLayerUpdate(false);
+-    }
+-
+     /** Returns the resting Y offset for a visible layer, or 0 when absent. */
+     public int getLayerRestingOffset(@LayerType int layerType) {
+         return mLayerRestingOffsets.get(layerType, 0);
+     }
+ 
+-    private int applyRetainedScrollOffHeight(int height, int minHeight) {
+-        if (mRetainedScrollOffHeight > 0 && height > minHeight) {
+-            int room = height - minHeight;
+-            minHeight += Math.min(mRetainedScrollOffHeight, room);
+-        }
+-        return minHeight;
+-    }
+-
+     /**
+      * Runs {@code runnable} while {@link #requestLayerUpdate} only recomputes the layer sizes. This
+      * lets a caller fold layer height changes made by synchronous observers into its own single
+@@ -639,7 +617,6 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+             mYOffsetOfLayers.put(type, layerYOffset);
+         }
+ 
+-        totalMinHeight = applyRetainedScrollOffHeight(height, totalMinHeight);
+         if (mTotalHeight != INVALID_HEIGHT) {
+             logIfHeightMismatch(
+                     "Heights before #repositionLayers",
+@@ -782,7 +759,6 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+         }
+ 
+         mHasMoreThanOneNonScrollableLayer = nonScrollableLayerCount > 1;
+-        minHeight = applyRetainedScrollOffHeight(height, minHeight);
+         mTotalHeight = height;
+         mTotalMinHeight = minHeight;
+ 
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+index 58a8974c3a..21df5be0ca 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -231,7 +231,6 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         mAppBarSupplier.removeObserver(mAppBarRefresh);
+         mKeyboardDelegate.removeKeyboardVisibilityListener(mKeyboardListener);
+         mPreferences.unregisterOnSharedPreferenceChangeListener(mPreferenceListener);
+-        mStacker.setRetainedScrollOffHeight(0);
+         resetVisuals(/* yieldLocationBar= */ yieldingToKeyboard());
+         removeOverlay(mTapCatcher);
+         removeOverlay(mAppBarOverlay);
+@@ -271,7 +270,6 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private void refresh() {
+         if (mDestroyed) return;
+         boolean want = shouldUsePill();
+-        mStacker.setRetainedScrollOffHeight(want ? mTouchHeightPx : 0);
+         // Viz scrolls the captured toolbar as soon as the finger moves, before a Java offset
+         // arrives. Hide that bitmap for the whole time the pill can show, including at rest.
+         holdToolbarCapture(want);
+@@ -312,11 +310,22 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     }
+ 
+     private float progress() {
+-        int span = mSizer.getBottomControlsHeight() - mSizer.getBottomControlsMinHeight();
++        int span = parkTravel();
+         if (span <= 0) return 0f;
+         return shapeProgress(mSizer.getBottomControlOffset() / (float) span);
+     }
+ 
++    /**
++     * How far the bar moves down before it rests as the pill. The controls themselves scroll
++     * fully off, so the page draws under the pill; the bar stops this short of that, keeping the
++     * pill's strip on screen.
++     */
++    private int parkTravel() {
++        int span = mSizer.getBottomControlsHeight() - mSizer.getBottomControlsMinHeight();
++        int travel = span - mTouchHeightPx;
++        return travel > 0 ? travel : span;
++    }
++
+     /**
+      * Pill shape for how far the bottom controls are scrolled off, from 0 (shown) to 1 (hidden).
+      * The first {@link #SHAPE_DEAD_BAND} of the scroll leaves the bar exactly at rest. An
+@@ -422,7 +431,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         View container = mControlContainer.getView();
+         float rest = restTranslation();
+         mRestTranslation = rest;
+-        container.setTranslationY(rest + offset);
++        container.setTranslationY(rest + Math.min(offset, Math.max(0, parkTravel())));
+     }
+ 
+     private void ensureLiveViewsVisible() {
