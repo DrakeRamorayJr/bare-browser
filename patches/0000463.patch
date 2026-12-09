@@ -1,0 +1,464 @@
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -202,6 +202,16 @@
+      * show the bar exactly where the real bar is.
+      */
+     static final float BAR_FACE_HOLD = 0.02f;
++
++    /**
++     * Two-step bar morph, step 1. From {@link #BAR_FACE_HOLD} to here the bar's own pill widens
++     * from its rect to the search field's rect. A bar already as wide as the field has nothing
++     * to widen, so the pill stays where it is.
++     */
++    static final float BAR_WIDEN_END = 0.07f;
++
++    /** The bar picture (URL, icons, toolbar fill) is fully gone by here, half way through step 1. */
++    static final float BAR_ICON_END = (BAR_FACE_HOLD + BAR_WIDEN_END) / 2f;
+     private static final float SHEET_FULL_GAP_DP = 8f;
+     // Clearance under a bottom-bar sheet so its action row, and the 48dp touch
+     // target of every button in that row, stays clear of the toolbar. A top-bar
+@@ -285,6 +295,13 @@
+      * It adds height at progress 0 but is not padding: the rows still end on the slot.
+      */
+     private int mMatchedCover;
++    /** Bar morph: the pill that widens under the bar picture. Null when it cannot be measured. */
++    private @Nullable GradientDrawable mBarPill;
++    /** The location bar's pill as left, top, right, bottom, relative to the bar picture. */
++    private final float[] mBarPillInBar = new float[4];
++    private final float[] mBarPillRect = new float[4];
++    private final float[] mBarFieldRect = new float[4];
++    private final float[] mBarMorphRect = new float[4];
+     private @Nullable RecyclerView mList;
+     private @Nullable LinearLayoutManager mLayoutManager;
+     private @Nullable TextView mCount;
+@@ -1374,6 +1391,8 @@
+                                 () -> {
+                                     if (mOpen || mProgress > 0f) return;
+                                     if (glass.isShowing()) glass.dismiss();
++                                    // The bar morph hides the field until its pill is over it.
++                                    setSearchFieldAlpha(1f);
+                                 }));
+     }
+ 
+@@ -3211,6 +3230,88 @@
+         return Math.min(0, barTopInPanel);
+     }
+ 
++    /**
++     * Bar morph, step 1: how far the bar's pill has widened to the search field, 0 to 1. Held at
++     * 0 below {@link #BAR_FACE_HOLD} so the last frames of a close are the bar itself, and at 1
++     * from {@link #BAR_WIDEN_END}. A function of progress alone, so a close retraces an open.
++     */
++    static float barWiden(float progress) {
++        if (progress <= BAR_FACE_HOLD) return 0f;
++        if (progress >= BAR_WIDEN_END) return 1f;
++        float t = (progress - BAR_FACE_HOLD) / (BAR_WIDEN_END - BAR_FACE_HOLD);
++        return t * t * (3f - 2f * t);
++    }
++
++    /**
++     * Opacity of the bar picture while the pill widens: 1 up to {@link #BAR_FACE_HOLD}, 0 from
++     * {@link #BAR_ICON_END}. Its icons and URL are invisible before the search field shows.
++     */
++    static float barIconAlpha(float progress) {
++        if (progress <= BAR_FACE_HOLD) return 1f;
++        if (progress >= BAR_ICON_END) return 0f;
++        return 1f - (progress - BAR_FACE_HOLD) / (BAR_ICON_END - BAR_FACE_HOLD);
++    }
++
++    /**
++     * Opacity of the widened pill, which is the only bar shape from {@link #BAR_ICON_END} on.
++     * It is opaque through the widening, and over the search field from there to
++     * {@link #BAR_FACE_END}, where it is gone. What the field shows through it is
++     * {@code 1 - barPillAlpha}.
++     */
++    static float barPillAlpha(float progress) {
++        if (progress <= BAR_WIDEN_END) return 1f;
++        if (progress >= BAR_FACE_END) return 0f;
++        return 1f - (progress - BAR_WIDEN_END) / (BAR_FACE_END - BAR_WIDEN_END);
++    }
++
++    /**
++     * Opacity set on the real search field. 0 while the pill is still widening, so the field
++     * never shows as a second bar beside it, and 1 once the pill has reached the field's rect
++     * and covers it exactly.
++     */
++    static float barFieldAlpha(float progress) {
++        return progress < BAR_WIDEN_END ? 0f : 1f;
++    }
++
++    /**
++     * Bar morph: how far the pill has moved to the field's top and bottom, 0 to 1. The first half
++     * of the widening is sideways only, so the pill covers the bar's own pill while the bar
++     * picture is still visible. From {@link #BAR_ICON_END} to {@link #BAR_WIDEN_END} it settles
++     * onto the field's height and place, which rides up with the card.
++     */
++    static float barSettle(float progress) {
++        if (progress <= BAR_ICON_END) return 0f;
++        if (progress >= BAR_WIDEN_END) return 1f;
++        float t = (progress - BAR_ICON_END) / (BAR_WIDEN_END - BAR_ICON_END);
++        return t * t * (3f - 2f * t);
++    }
++
++    /**
++     * The pill's rect at {@code progress}. Left and right move from {@code bar} to {@code field}
++     * by {@link #barWiden}, top and bottom by {@link #barSettle}. Rects are left, top, right,
++     * bottom in the same space. {@code out} may not be {@code bar} or {@code field}.
++     */
++    static void barMorphBounds(float progress, float[] bar, float[] field, float[] out) {
++        float widen = barWiden(progress);
++        float settle = barSettle(progress);
++        out[0] = barLerp(bar[0], field[0], widen);
++        out[1] = barLerp(bar[1], field[1], settle);
++        out[2] = barLerp(bar[2], field[2], widen);
++        out[3] = barLerp(bar[3], field[3], settle);
++    }
++
++    /** Exact at both ends: {@code from} at 0, {@code to} at 1, and no drift when they are equal. */
++    private static float barLerp(float from, float to, float t) {
++        if (t <= 0f) return from;
++        if (t >= 1f) return to;
++        return from + (to - from) * t;
++    }
++
++    /** Corner radius of a fully rounded pill with this rect. */
++    static float barPillRadius(float[] rect) {
++        return Math.max(0f, Math.min(rect[2] - rect[0], rect[3] - rect[1]) / 2f);
++    }
++
+     /**
+      * Shows the bar face on the card's top below {@link #BAR_FACE_END}. A face is drawn once
+      * per entry into that range (a pull from the bar, or a close coming down), so it shows
+@@ -3242,10 +3343,87 @@
+         if (bounds.top != pinTop) {
+             face.setBounds(bounds.left, pinTop, bounds.right, pinTop + bounds.height());
+         }
+-        face.setAlpha(Math.round(255f * barFaceAlpha(mProgress)));
++        GradientDrawable pill = mBarPill;
++        if (pill != null && searchFieldRectInPanel(panel, mBarFieldRect)) {
++            face.setAlpha(Math.round(255f * barIconAlpha(mProgress)));
++            Rect at = face.getBounds();
++            mBarPillRect[0] = at.left + mBarPillInBar[0];
++            mBarPillRect[1] = at.top + mBarPillInBar[1];
++            mBarPillRect[2] = at.left + mBarPillInBar[2];
++            mBarPillRect[3] = at.top + mBarPillInBar[3];
++            barMorphBounds(mProgress, mBarPillRect, mBarFieldRect, mBarMorphRect);
++            pill.setBounds(
++                    Math.round(mBarMorphRect[0]),
++                    Math.round(mBarMorphRect[1]),
++                    Math.round(mBarMorphRect[2]),
++                    Math.round(mBarMorphRect[3]));
++            pill.setCornerRadius(barPillRadius(mBarMorphRect));
++            pill.setAlpha(Math.round(255f * barPillAlpha(mProgress)));
++            setSearchFieldAlpha(barFieldAlpha(mProgress));
++        } else {
++            // No pill to widen, or no field to widen to: the one picture fades over the field.
++            face.setAlpha(Math.round(255f * barFaceAlpha(mProgress)));
++            if (pill != null) pill.setAlpha(0);
++            setSearchFieldAlpha(1f);
++        }
+         panel.invalidate();
+     }
+ 
++    /** The search field's rect in the panel's own space, ignoring the panel's translation. */
++    private boolean searchFieldRectInPanel(Panel panel, float[] out) {
++        View field = mSearchField;
++        if (field == null
++                || field.getVisibility() != View.VISIBLE
++                || field.getWidth() <= 0
++                || field.getHeight() <= 0) {
++            return false;
++        }
++        float x = 0f;
++        float y = 0f;
++        View view = field;
++        while (view != panel) {
++            x += view.getLeft();
++            y += view.getTop();
++            if (!(view.getParent() instanceof View parent)) return false;
++            view = parent;
++        }
++        out[0] = x;
++        out[1] = y;
++        out[2] = x + field.getWidth();
++        out[3] = y + field.getHeight();
++        return true;
++    }
++
++    /** The search field and its clear button follow one opacity, so neither shows early. */
++    private void setSearchFieldAlpha(float alpha) {
++        View field = mSearchField;
++        if (field != null && field.getAlpha() != alpha) field.setAlpha(alpha);
++        View clear = mSearchClear;
++        if (clear != null && clear.getAlpha() != alpha) clear.setAlpha(alpha);
++    }
++
++    /**
++     * The location bar's pill in the bar picture, left, top, right, bottom from the bar's top
++     * left. False when the pill is not laid out inside the bar.
++     */
++    private boolean measureBarPill(View bar, int[] barAt, float[] out) {
++        View pill = mActivity.findViewById(R.id.location_bar_background_view);
++        if (pill == null || pill.getWidth() <= 0 || isInside(pill, mRoot)) {
++            pill = mActivity.findViewById(R.id.location_bar);
++        }
++        if (pill == null || pill.getWidth() <= 0 || pill.getHeight() <= 0) return false;
++        int[] pillAt = new int[2];
++        pill.getLocationOnScreen(pillAt);
++        out[0] = pillAt[0] - barAt[0];
++        out[1] = pillAt[1] - barAt[1];
++        out[2] = out[0] + pill.getWidth();
++        out[3] = out[1] + pill.getHeight();
++        return out[0] >= 0f
++                && out[1] >= 0f
++                && out[2] <= bar.getWidth()
++                && out[3] <= bar.getHeight();
++    }
++
+     /** Draws control_container into a bitmap and lays it on the panel's top edge. */
+     private void captureBarFace(Panel panel) {
+         removeBarFace();
+@@ -3265,6 +3443,13 @@
+         int left = barAt[0] - panelAt[0];
+         BitmapDrawable face = new BitmapDrawable(mActivity.getResources(), bitmap);
+         face.setBounds(left, 0, left + bar.getWidth(), bar.getHeight());
++        if (measureBarPill(bar, barAt, mBarPillInBar)) {
++            // Under the picture, so the pill widens out from behind the bar's own pill.
++            GradientDrawable pill = new GradientDrawable();
++            pill.setColor(settledPillColor());
++            panel.getOverlay().add(pill);
++            mBarPill = pill;
++        }
+         panel.getOverlay().add(face);
+         mBarFace = face;
+         mBarFaceTopOnScreen = barAt[1];
+@@ -3272,6 +3457,11 @@
+     }
+ 
+     private void removeBarFace() {
++        setSearchFieldAlpha(1f);
++        GradientDrawable pill = mBarPill;
++        mBarPill = null;
++        Panel pillPanel = mPanel;
++        if (pill != null && pillPanel != null) pillPanel.getOverlay().remove(pill);
+         BitmapDrawable face = mBarFace;
+         if (face == null) return;
+         Panel panel = mPanel;
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -12916,6 +12916,213 @@
+         assertEquals(36, BareVerticalTabsDrawer.matchedFieldTop(150, 120, 168, 36));
+     }
+ 
++    // The minimal bar's pill is narrower than the sheet's search field (px, left top right bottom).
++    private static final float[] MORPH_BAR = {120f, 48f, 700f, 168f};
++    private static final float[] MORPH_FIELD = {36f, 30f, 1044f, 150f};
++
++    private static void assertRect(float[] expected, float[] actual, float delta) {
++        assertRect("rect", expected, actual, delta);
++    }
++
++    private static void assertRect(String message, float[] expected, float[] actual, float delta) {
++        assertEquals(message + " length", expected.length, actual.length);
++        for (int i = 0; i < expected.length; i++) {
++            assertEquals(message + " [" + i + "]", expected[i], actual[i], delta);
++        }
++    }
++
++    private static float[] morphBounds(float progress, float[] bar, float[] field) {
++        float[] out = new float[4];
++        BareVerticalTabsDrawer.barMorphBounds(progress, bar, field, out);
++        return out;
++    }
++
++    @Test
++    public void testBarMorphTimingOrdersTheTwoSteps() {
++        float hold = BareVerticalTabsDrawer.BAR_FACE_HOLD;
++        float icons = BareVerticalTabsDrawer.BAR_ICON_END;
++        float widen = BareVerticalTabsDrawer.BAR_WIDEN_END;
++        float end = BareVerticalTabsDrawer.BAR_FACE_END;
++        assertEquals(0.02f, hold, 0f);
++        assertEquals(0.045f, icons, 0.0001f);
++        assertEquals(0.07f, widen, 0f);
++        assertEquals(0.12f, end, 0f);
++        assertTrue(hold < icons && icons <= widen && widen < end);
++    }
++
++    @Test
++    public void testBarMorphWidensFromTheBarToTheField() {
++        float hold = BareVerticalTabsDrawer.BAR_FACE_HOLD;
++        float widen = BareVerticalTabsDrawer.BAR_WIDEN_END;
++        // Held on the bar through the closed frames.
++        assertRect(MORPH_BAR, morphBounds(0f, MORPH_BAR, MORPH_FIELD), 0f);
++        assertRect(MORPH_BAR, morphBounds(hold, MORPH_BAR, MORPH_FIELD), 0f);
++        // Half way through the widening the pill is half way across, and not yet moved up or
++        // down: the first step is sideways only.
++        float[] half = morphBounds((hold + widen) / 2f, MORPH_BAR, MORPH_FIELD);
++        assertEquals(78f, half[0], 0.01f);
++        assertEquals(48f, half[1], 0.01f);
++        assertEquals(872f, half[2], 0.01f);
++        assertEquals(168f, half[3], 0.01f);
++        // Half way through the settle it is half way to the field's height too.
++        float[] settle = morphBounds((BareVerticalTabsDrawer.BAR_ICON_END + widen) / 2f, MORPH_BAR, MORPH_FIELD);
++        assertEquals(39f, settle[1], 0.01f);
++        assertEquals(159f, settle[3], 0.01f);
++        // The field's own rect from the end of the widening on, exactly.
++        assertRect(MORPH_FIELD, morphBounds(widen, MORPH_BAR, MORPH_FIELD), 0f);
++        assertRect(
++                MORPH_FIELD,
++                morphBounds(BareVerticalTabsDrawer.BAR_FACE_END, MORPH_BAR, MORPH_FIELD),
++                0f);
++        assertRect(MORPH_FIELD, morphBounds(1f, MORPH_BAR, MORPH_FIELD), 0f);
++        // Wider on every step, and always around the bar's own pill.
++        float[] previous = morphBounds(0f, MORPH_BAR, MORPH_FIELD);
++        for (int i = 1; i <= 200; i++) {
++            float[] now = morphBounds(i / 1000f, MORPH_BAR, MORPH_FIELD);
++            assertTrue("left only moves out at " + i, now[0] <= previous[0]);
++            assertTrue("right only moves out at " + i, now[2] >= previous[2]);
++            assertTrue("covers the bar's width at " + i, now[0] <= MORPH_BAR[0] && now[2] >= MORPH_BAR[2]);
++            previous = now;
++        }
++        // A fully rounded pill: half the shorter side, at every width.
++        assertEquals(60f, BareVerticalTabsDrawer.barPillRadius(MORPH_BAR), 0.01f);
++        assertEquals(60f, BareVerticalTabsDrawer.barPillRadius(MORPH_FIELD), 0.01f);
++        // The shorter side decides.
++        assertEquals(5f, BareVerticalTabsDrawer.barPillRadius(new float[] {0f, 0f, 10f, 90f}), 0f);
++    }
++
++    @Test
++    public void testBarMorphIconsAreGoneBeforeTheFieldFadesIn() {
++        float hold = BareVerticalTabsDrawer.BAR_FACE_HOLD;
++        assertEquals(1f, BareVerticalTabsDrawer.barIconAlpha(0f), 0f);
++        assertEquals(1f, BareVerticalTabsDrawer.barIconAlpha(hold), 0f);
++        assertEquals(
++                0.5f,
++                BareVerticalTabsDrawer.barIconAlpha((hold + BareVerticalTabsDrawer.BAR_ICON_END) / 2f),
++                0.0001f);
++        assertEquals(0f, BareVerticalTabsDrawer.barIconAlpha(BareVerticalTabsDrawer.BAR_ICON_END), 0f);
++        float previous = 1f;
++        for (int i = 0; i <= 300; i++) {
++            float progress = i / 1000f;
++            float icons = BareVerticalTabsDrawer.barIconAlpha(progress);
++            assertTrue("icons only fade out at " + i, icons <= previous);
++            previous = icons;
++            // The real field is hidden while the pill widens and shows only from its end.
++            float field = BareVerticalTabsDrawer.barFieldAlpha(progress);
++            if (field > 0f) assertEquals("icons gone when the field shows at " + i, 0f, icons, 0f);
++            // The fade of the field's content starts after the icons are fully transparent.
++            float reveal = 1f - BareVerticalTabsDrawer.barPillAlpha(progress);
++            if (reveal > 0f) assertEquals("icons gone when the field fades in at " + i, 0f, icons, 0f);
++        }
++        assertEquals(0f, BareVerticalTabsDrawer.barFieldAlpha(0f), 0f);
++        assertEquals(0f, BareVerticalTabsDrawer.barFieldAlpha(0.0699f), 0f);
++        assertEquals(1f, BareVerticalTabsDrawer.barFieldAlpha(0.07f), 0f);
++        assertEquals(1f, BareVerticalTabsDrawer.barFieldAlpha(1f), 0f);
++    }
++
++    @Test
++    public void testBarMorphNeverShowsTwoBarShapes() {
++        float widen = BareVerticalTabsDrawer.BAR_WIDEN_END;
++        float end = BareVerticalTabsDrawer.BAR_FACE_END;
++        // The field's content fades in over [widen, end] under the pill, and not before.
++        assertEquals(0f, 1f - BareVerticalTabsDrawer.barPillAlpha(widen), 0f);
++        assertEquals(0.5f, 1f - BareVerticalTabsDrawer.barPillAlpha((widen + end) / 2f), 0.0001f);
++        assertEquals(1f, 1f - BareVerticalTabsDrawer.barPillAlpha(end), 0f);
++        for (int i = 0; i <= 300; i++) {
++            float progress = i / 1000f;
++            float[] pill = morphBounds(progress, MORPH_BAR, MORPH_FIELD);
++            float pillAlpha = BareVerticalTabsDrawer.barPillAlpha(progress);
++            float fieldAlpha = BareVerticalTabsDrawer.barFieldAlpha(progress);
++            float picture = BareVerticalTabsDrawer.barIconAlpha(progress);
++            String at = " at " + i;
++            // The field is only ever visible under a pill that is exactly its own rect.
++            if (fieldAlpha > 0f && pillAlpha > 0f) {
++                assertRect("pill is the field" + at, MORPH_FIELD, pill, 0f);
++            }
++            // The bar's own picture is only ever visible with the field hidden, and under a
++            // pill that is opaque and covers the bar's pill, so one shape shows.
++            if (picture > 0f) {
++                assertEquals("field hidden" + at, 0f, fieldAlpha, 0f);
++                assertEquals("pill opaque" + at, 1f, pillAlpha, 0f);
++                assertTrue(
++                        "covers the bar" + at,
++                        pill[0] <= MORPH_BAR[0]
++                                && pill[1] <= MORPH_BAR[1]
++                                && pill[2] >= MORPH_BAR[2]
++                                && pill[3] >= MORPH_BAR[3]);
++            }
++            // The pill is not removed before the field is fully there.
++            if (pillAlpha == 0f) {
++                assertEquals("field opaque" + at, 1f, fieldAlpha, 0f);
++                assertTrue("past the fade" + at, progress >= end);
++            }
++            // Past the end only the field is left.
++            if (progress >= end) {
++                assertEquals(0f, pillAlpha, 0f);
++                assertEquals(0f, picture, 0f);
++            }
++        }
++    }
++
++    @Test
++    public void testBarMorphRetracesOnTheWayDown() {
++        int steps = 240;
++        float[][] opening = new float[steps + 1][];
++        for (int i = 0; i <= steps; i++) opening[i] = barMorphState(i / 1000f);
++        // Closing visits the same progress values backward, and each value is the same.
++        for (int i = steps; i >= 0; i--) {
++            assertRect("close matches open at " + i, opening[i], barMorphState(i / 1000f), 0f);
++        }
++        // A pull that turns around part way returns to the same state at the same progress.
++        float[] before = barMorphState(0.05f);
++        barMorphState(0.11f);
++        barMorphState(0.01f);
++        assertRect(before, barMorphState(0.05f), 0f);
++        // Opening only widens and fades, so closing only narrows and brings the pieces back.
++        // State: left, top, right, bottom, widen, settle, picture, pill, field, reveal.
++        for (int i = 1; i <= steps; i++) {
++            float[] now = opening[i];
++            float[] last = opening[i - 1];
++            assertTrue("left moves out at " + i, now[0] <= last[0]);
++            assertTrue("right moves out at " + i, now[2] >= last[2]);
++            assertTrue("widen grows at " + i, now[4] >= last[4]);
++            assertTrue("settle grows at " + i, now[5] >= last[5]);
++            assertTrue("picture fades at " + i, now[6] <= last[6]);
++            assertTrue("pill fades at " + i, now[7] <= last[7]);
++            assertTrue("field shows at " + i, now[8] >= last[8]);
++            assertTrue("reveal grows at " + i, now[9] >= last[9]);
++        }
++    }
++
++    @Test
++    public void testBarMorphLeavesAFieldWidePillWhereItIs() {
++        // The five-button layout: the bar's pill is already the field's rect.
++        float[] same = {36f, 30f, 1044f, 150f};
++        for (int i = 0; i <= 200; i++) {
++            assertRect(
++                    "no widening at " + i,
++                    same,
++                    morphBounds(i / 1000f, same, MORPH_FIELD),
++                    0f);
++        }
++    }
++
++    private static float[] barMorphState(float progress) {
++        float[] bounds = morphBounds(progress, MORPH_BAR, MORPH_FIELD);
++        return new float[] {
++            bounds[0],
++            bounds[1],
++            bounds[2],
++            bounds[3],
++            BareVerticalTabsDrawer.barWiden(progress),
++            BareVerticalTabsDrawer.barSettle(progress),
++            BareVerticalTabsDrawer.barIconAlpha(progress),
++            BareVerticalTabsDrawer.barPillAlpha(progress),
++            BareVerticalTabsDrawer.barFieldAlpha(progress),
++            1f - BareVerticalTabsDrawer.barPillAlpha(progress)
++        };
++    }
++
+     /** Scale, band, and per-step change against {@link #bottomDimForTest}. */
+     private void assertPageScaleEase(
+             View page, float progress, float prevProgress, float prevScale) {
