@@ -1,0 +1,1225 @@
+diff --git a/chrome/android/java/res/xml/bare_toolbar_preferences.xml b/chrome/android/java/res/xml/bare_toolbar_preferences.xml
+index 90a4dab722..f886c5c581 100644
+--- a/chrome/android/java/res/xml/bare_toolbar_preferences.xml
++++ b/chrome/android/java/res/xml/bare_toolbar_preferences.xml
+@@ -38,6 +38,12 @@ found in the LICENSE file.
+             android:persistent="false"
+             android:title="@string/bare_pref_addressbar_back_title"
+             android:summary="@string/bare_pref_addressbar_back_summary" />
++
++        <ListPreference
++            android:key="bare_toolbar_when_scrolling"
++            android:order="4"
++            android:persistent="false"
++            android:title="@string/bare_toolbar_when_scrolling_title" />
+     </PreferenceCategory>
+ 
+     <PreferenceCategory
+diff --git a/chrome/android/java/res_chromium_base/values/channel_constants.xml b/chrome/android/java/res_chromium_base/values/channel_constants.xml
+index 3225d0e925..03c4bfaa06 100644
+--- a/chrome/android/java/res_chromium_base/values/channel_constants.xml
++++ b/chrome/android/java/res_chromium_base/values/channel_constants.xml
+@@ -34,6 +34,9 @@ found in the LICENSE file.
+     <string name="bare_toolbar_menu_left_summary_minimal">Only for the full bar. The minimal bar keeps the menu on the right</string>
+     <string name="bare_toolbar_always_visible_title">Keep toolbar visible</string>
+     <string name="bare_toolbar_always_visible_summary">The toolbar stays on screen while you scroll, in both layouts</string>
++    <string name="bare_toolbar_when_scrolling_title">When scrolling</string>
++    <string name="bare_toolbar_scroll_hide">Hide</string>
++    <string name="bare_toolbar_scroll_pill">Shrink to pill</string>
+     <string name="bare_pref_addressbar_back_title">Back button on the address bar</string>
+     <string name="bare_pref_addressbar_back_summary">Show a back arrow inside the address bar. Back still works from the system back button or gesture</string>
+     <string name="bare_toolbar_preview_hint">Tap a button to choose what it does</string>
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/settings/BareToolbarSettingsFragment.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/settings/BareToolbarSettingsFragment.java
+index 7d4024746c..ec5cdb47cd 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/settings/BareToolbarSettingsFragment.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/settings/BareToolbarSettingsFragment.java
+@@ -69,6 +69,7 @@ public class BareToolbarSettingsFragment extends ChromeBaseSettingsFragment {
+     static final String PREF_PREVIEW = "bare_toolbar_preview";
+     static final String PREF_MINIMAL = "bare_toolbar_minimal";
+     static final String PREF_ALWAYS_VISIBLE = "bare_toolbar_always_visible";
++    static final String PREF_WHEN_SCROLLING = "bare_toolbar_when_scrolling";
+     static final String PREF_MENU_LEFT = "bare_toolbar_menu_left";
+     static final String PREF_RESET = "bare_toolbar_reset";
+     static final String PREF_SWIPE = "bare_toolbar_swipe_action";
+@@ -140,6 +141,8 @@ public class BareToolbarSettingsFragment extends ChromeBaseSettingsFragment {
+         }
+         ListPreference position = findPreference(PREF_ADDRESS_BAR_POSITION);
+         if (position != null && position.isVisible()) updateAddressBarPositionPref(position);
++        ListPreference scroll = findPreference(PREF_WHEN_SCROLLING);
++        if (scroll != null) refreshScrollBehaviorPref(scroll);
+         updateShortcutInPreview();
+         updateMenuLeftAvailability();
+     }
+@@ -367,6 +370,42 @@ public class BareToolbarSettingsFragment extends ChromeBaseSettingsFragment {
+                                     (boolean) newValue);
+                     return true;
+                 });
++        initScrollBehaviorPref();
++    }
++
++    /** Hide is the absent value. The key is written only after the user picks an option. */
++    private void initScrollBehaviorPref() {
++        ListPreference scroll = (ListPreference) findPreference(PREF_WHEN_SCROLLING);
++        assert scroll != null;
++        scroll.setPersistent(false);
++        scroll.setEntries(
++                new CharSequence[] {
++                    getString(R.string.bare_toolbar_scroll_hide),
++                    getString(R.string.bare_toolbar_scroll_pill)
++                });
++        scroll.setEntryValues(new CharSequence[] {"0", "1"});
++        refreshScrollBehaviorPref(scroll);
++        scroll.setOnPreferenceChangeListener(
++                (pref, newValue) -> {
++                    int chosen = "1".equals(newValue) ? 1 : 0;
++                    ChromeSharedPreferences.getInstance()
++                            .writeInt(ChromePreferenceKeys.BARE_SCROLL_BEHAVIOR, chosen);
++                    pref.setSummary(
++                            chosen == 1
++                                    ? R.string.bare_toolbar_scroll_pill
++                                    : R.string.bare_toolbar_scroll_hide);
++                    return true;
++                });
++    }
++
++    private void refreshScrollBehaviorPref(ListPreference scroll) {
++        boolean pill =
++                ChromeSharedPreferences.getInstance()
++                                .readInt(ChromePreferenceKeys.BARE_SCROLL_BEHAVIOR, 0)
++                        == 1;
++        scroll.setValue(pill ? "1" : "0");
++        scroll.setSummary(
++                pill ? R.string.bare_toolbar_scroll_pill : R.string.bare_toolbar_scroll_hide);
+     }
+ 
+     /**
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+index 7feefb7148..3babf5d6e2 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+@@ -555,6 +555,7 @@ public class ToolbarManager
+ 
+     private @Nullable StripLayoutHelperManager mStripLayoutHelperManager;
+     private @Nullable MiniOriginBarController mMiniOriginBarController;
++    private @Nullable BareFloatingPillController mBareFloatingPillController;
+     private @Nullable ToolbarPositionController mToolbarPositionController;
+     private @Nullable UndoBarThrottle mUndoBarThrottle;
+     private final @Nullable BottomBarHostManager mBottomBarHostManager;
+@@ -2216,6 +2217,38 @@ public class ToolbarManager
+                         controlContainerTranslationSupplier,
+                         keyboardAccessoryStateSupplier.getIsSheetShowingSupplier(),
+                         this::isUrlBarFocused);
++        mBareFloatingPillController =
++                new BareFloatingPillController(
++                        mActivity,
++                        mLocationBar,
++                        mToolbarLayout,
++                        mControlContainer,
++                        mBrowserControlsSizer,
++                        mBottomControlsStacker,
++                        mSuppressToolbarSceneLayerSupplier,
++                        mWindowAndroid.getKeyboardDelegate(),
++                        mFormFieldFocusedSupplier.getObservable(),
++                        mOmniboxFocusStateSupplier,
++                        mIsTabSwitcherFinishedShowingSupplier,
++                        mFullscreenManager.getPersistentFullscreenModeSupplier(),
++                        mBottomAppBarCoordinatorSupplier,
++                        mProgressBarContainer,
++                        this::isUrlBarFocused,
++                        this::expandBottomControlsForPill);
++    }
++
++    private void expandBottomControlsForPill() {
++        Tab tab = mActivityTabProvider.get();
++        if (tab != null
++                && !tab.isDestroyed()
++                && tab.getWebContents() != null
++                && tab.isUserInteractable()
++                && !tab.isNativePage()) {
++            TabBrowserControlsConstraintsHelper.update(
++                    tab, BrowserControlsState.SHOWN, /* animate= */ true);
++            return;
++        }
++        mBrowserControlsSizer.showAndroidControls(true);
+     }
+ 
+     // TODO(b/315204103): add tests
+@@ -3478,6 +3511,11 @@ public class ToolbarManager
+             mMiniOriginBarController = null;
+         }
+ 
++        if (mBareFloatingPillController != null) {
++            mBareFloatingPillController.destroy();
++            mBareFloatingPillController = null;
++        }
++
+         if (mOverridableTabCount != null) {
+             mOverridableTabCount.destroy();
+             mOverridableTabCount = null;
+diff --git a/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java b/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java
+index b2a4794af7..45fc25f603 100644
+--- a/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java
++++ b/chrome/browser/browser_controls/android/java/src/org/chromium/chrome/browser/browser_controls/BottomControlsStacker.java
+@@ -168,6 +168,9 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+ 
+     private int mTotalHeight = INVALID_HEIGHT;
+     private int mTotalMinHeight = INVALID_HEIGHT;
++    // Pixels of a scrollable layer that stay on screen. The pill uses this so the bar
++    // shrinks instead of leaving. Zero is the usual full scroll-off.
++    private int mRetainedScrollOffHeight;
+ 
+     private @Nullable BrowserControlsOffsetTagsInfo mOffsetTagsInfo;
+ 
+@@ -304,6 +307,30 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+                 || mBrowserControlsState == BrowserControlsState.SHOWN;
+     }
+ 
++    /**
++     * Keep {@code px} of the scrollable bottom controls on screen. The next layer update passes
++     * that into {@link BrowserControlsSizer#setBottomControlsHeight}. Unchanged values do nothing.
++     */
++    public void setRetainedScrollOffHeight(int px) {
++        int next = Math.max(0, px);
++        if (mRetainedScrollOffHeight == next) return;
++        mRetainedScrollOffHeight = next;
++        requestLayerUpdate(false);
++    }
++
++    /** Returns the resting Y offset for a visible layer, or 0 when absent. */
++    public int getLayerRestingOffset(@LayerType int layerType) {
++        return mLayerRestingOffsets.get(layerType, 0);
++    }
++
++    private int applyRetainedScrollOffHeight(int height, int minHeight) {
++        if (mRetainedScrollOffHeight > 0 && height > minHeight) {
++            int room = height - minHeight;
++            minHeight += Math.min(mRetainedScrollOffHeight, room);
++        }
++        return minHeight;
++    }
++
+     /**
+      * Runs {@code runnable} while {@link #requestLayerUpdate} only recomputes the layer sizes. This
+      * lets a caller fold layer height changes made by synchronous observers into its own single
+@@ -612,6 +639,7 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+             mYOffsetOfLayers.put(type, layerYOffset);
+         }
+ 
++        totalMinHeight = applyRetainedScrollOffHeight(height, totalMinHeight);
+         if (mTotalHeight != INVALID_HEIGHT) {
+             logIfHeightMismatch(
+                     "Heights before #repositionLayers",
+@@ -754,6 +782,7 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
+         }
+ 
+         mHasMoreThanOneNonScrollableLayer = nonScrollableLayerCount > 1;
++        minHeight = applyRetainedScrollOffHeight(height, minHeight);
+         mTotalHeight = height;
+         mTotalMinHeight = minHeight;
+ 
+diff --git a/chrome/browser/preferences/android/java/src/org/chromium/chrome/browser/preferences/ChromePreferenceKeys.java b/chrome/browser/preferences/android/java/src/org/chromium/chrome/browser/preferences/ChromePreferenceKeys.java
+index 1af129ac45..962d2d6b33 100644
+--- a/chrome/browser/preferences/android/java/src/org/chromium/chrome/browser/preferences/ChromePreferenceKeys.java
++++ b/chrome/browser/preferences/android/java/src/org/chromium/chrome/browser/preferences/ChromePreferenceKeys.java
+@@ -476,6 +476,12 @@ public final class ChromePreferenceKeys {
+     /** Whether uBlock Origin is subscribed to BareFilter, the list Bare hosts. On unless turned off. */
+     public static final String BARE_FILTER_ENABLED = "Chrome.Bare.BareFilterEnabled";
+ 
++    /**
++     * When scrolling the bottom bar. 0 hides it, 1 shrinks it to a pill. Absent means hide, and
++     * nothing writes the key until the user changes the setting.
++     */
++    public static final String BARE_SCROLL_BEHAVIOR = "Chrome.Bare.ScrollBehavior";
++
+     /** Whether flicks follow the finger like a native list: capped speed, no boosting. Off unless on. */
+     public static final String BARE_SMOOTH_SCROLLING = "Chrome.Bare.SmoothScrolling";
+ 
+@@ -1570,6 +1576,7 @@ public final class ChromePreferenceKeys {
+                 BARE_MINIMAL_LAYOUT,
+                 BARE_MENU_ON_LEFT,
+                 BARE_FILTER_ENABLED,
++                BARE_SCROLL_BEHAVIOR,
+                 BARE_SMOOTH_SCROLLING,
+                 BARE_SMOOTH_SCROLLING_RESET,
+                 BARE_APP_MENU_ORDER,
+diff --git a/chrome/browser/ui/android/toolbar/BUILD.gn b/chrome/browser/ui/android/toolbar/BUILD.gn
+index 5b33e3fe0b..1688ebe755 100644
+--- a/chrome/browser/ui/android/toolbar/BUILD.gn
++++ b/chrome/browser/ui/android/toolbar/BUILD.gn
+@@ -140,6 +140,7 @@ android_library("core_java") {
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarFeatures.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarHairlineView.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarIntentMetadata.java",
++    "java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java",
+     "java/src/org/chromium/chrome/browser/toolbar/BareMinimalLayoutToggle.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarLongPressMenuHandler.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarPositionController.java",
+diff --git a/chrome/browser/ui/android/toolbar/java/res/values/dimens.xml b/chrome/browser/ui/android/toolbar/java/res/values/dimens.xml
+index 25f986282e..a060ffa933 100644
+--- a/chrome/browser/ui/android/toolbar/java/res/values/dimens.xml
++++ b/chrome/browser/ui/android/toolbar/java/res/values/dimens.xml
+@@ -50,6 +50,12 @@ found in the LICENSE file.
+     <dimen name="glic_action_chip_horizontal_inset">4dp</dimen>
+ 
+     <dimen name="mini_origin_bar_height">28dp</dimen>
++    <dimen name="bare_floating_pill_height">32dp</dimen>
++    <dimen name="bare_floating_pill_touch_height">48dp</dimen>
++    <dimen name="bare_floating_pill_min_width">96dp</dimen>
++    <dimen name="bare_floating_pill_max_width">280dp</dimen>
++    <dimen name="bare_floating_pill_lock_pad">40dp</dimen>
++    <dimen name="bare_floating_pill_side_margin">32dp</dimen>
+ 
+     <!-- Home Button Menu dimensions-->
+     <dimen name="home_button_list_menu_width">222dp</dimen>
+diff --git a/chrome/browser/ui/android/toolbar/java/res/values/values.xml b/chrome/browser/ui/android/toolbar/java/res/values/values.xml
+index 75a2232e4d..bcb6635806 100644
+--- a/chrome/browser/ui/android/toolbar/java/res/values/values.xml
++++ b/chrome/browser/ui/android/toolbar/java/res/values/values.xml
+@@ -13,4 +13,5 @@ found in the LICENSE file.
+     <integer name="window_controls_overlay_toggle_level_enable">0</integer>
+     <integer name="window_controls_overlay_toggle_level_disable">1</integer>
+ 
++    <string name="bare_floating_pill_show" translatable="false">Show the address bar</string>
+ </resources>
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+new file mode 100644
+index 0000000000..95b1e24cd6
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -0,0 +1,837 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.toolbar;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.content.SharedPreferences.OnSharedPreferenceChangeListener;
++import android.graphics.Outline;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.ViewOutlineProvider;
++import android.view.WindowInsets;
++import android.widget.FrameLayout;
++import android.widget.TextView;
++
++import androidx.core.view.WindowInsetsCompat;
++
++import org.chromium.base.Callback;
++import org.chromium.base.ContextUtils;
++import org.chromium.base.supplier.MonotonicObservableSupplier;
++import org.chromium.base.supplier.NonNullObservableSupplier;
++import org.chromium.base.supplier.SettableNonNullObservableSupplier;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.browser_controls.BottomControlsStacker;
++import org.chromium.chrome.browser.browser_controls.BottomControlsStacker.LayerType;
++import org.chromium.chrome.browser.browser_controls.BrowserControlsSizer;
++import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
++import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
++import org.chromium.chrome.browser.omnibox.LocationBar;
++import org.chromium.chrome.browser.omnibox.UrlBarData;
++import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
++import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
++import org.chromium.chrome.browser.toolbar.bottom.BottomControlsCoordinator;
++import org.chromium.chrome.browser.toolbar.settings.AddressBarPreference;
++import org.chromium.chrome.browser.toolbar.top.ToolbarControlContainer;
++import org.chromium.ui.KeyboardVisibilityDelegate;
++import org.chromium.ui.KeyboardVisibilityDelegate.KeyboardVisibilityListener;
++
++import java.util.function.BooleanSupplier;
++
++/**
++ * Shrinks the bottom address bar to a centered pill while the page scrolls. The default setting
++ * leaves the bar on the 2.0.7 path: this object does not change heights, clips, or alphas until
++ * the user chooses the pill.
++ *
++ * <p>The scroll distance comes from the browser controls offset. The minimum height is a retained
++ * strip on {@link BottomControlsStacker}, so page sizing, the keyboard, and fullscreen stay on
++ * Chromium's own path. The pill itself is a clip of the live toolbar, not a second view.
++ */
++@NullMarked
++public class BareFloatingPillController implements BrowserControlsStateProvider.Observer {
++    /** Absent, and 0, both mean the bar hides. 1 shrinks it to a pill. */
++    private static final int SCROLL_PILL = 1;
++
++    private static final int FAVICON_ID =
++            org.chromium.chrome.browser.omnibox.R.id.location_bar_site_favicon;
++    private static final int LOCK_ID =
++            org.chromium.chrome.browser.omnibox.R.id.location_bar_status_icon;
++
++    private final LocationBar mLocationBar;
++    private final View mToolbar;
++    private final ControlContainer mControlContainer;
++    private final BrowserControlsSizer mSizer;
++    private final BottomControlsStacker mStacker;
++    private final SettableNonNullObservableSupplier<Boolean> mSuppressToolbarSceneLayer;
++    private final KeyboardVisibilityDelegate mKeyboardDelegate;
++    private final NonNullObservableSupplier<Boolean> mFormFieldFocused;
++    private final NonNullObservableSupplier<Boolean> mOmniboxFocused;
++    private final NonNullObservableSupplier<Boolean> mTabSwitcherShowing;
++    private final NonNullObservableSupplier<Boolean> mPersistentFullscreen;
++    private final MonotonicObservableSupplier<BottomControlsCoordinator> mAppBarSupplier;
++    private final @Nullable View mProgressBarContainer;
++    private final BooleanSupplier mUrlBarFocused;
++    private final Runnable mExpandControls;
++    private final SharedPreferences mPreferences;
++
++    private final int mPillHeightPx;
++    private final int mTouchHeightPx;
++    private final int mMinWidthPx;
++    private final int mMaxWidthPx;
++    private final int mLockPadPx;
++    private final int mSideMarginPx;
++
++    private final @Nullable View mHomeButton;
++    private final @Nullable View mBackButton;
++    private final @Nullable View mToolbarButtons;
++    private @Nullable View mTapCatcher;
++    private @Nullable View mAppBarOverlay;
++    private @Nullable BottomControlsCoordinator mAppBar;
++
++    private final ViewOutlineProvider mOutlineProvider =
++            new ViewOutlineProvider() {
++                @Override
++                public void getOutline(View view, Outline outline) {
++                    outline.setRoundRect(
++                            mOutlineLeft,
++                            mOutlineTop,
++                            mOutlineRight,
++                            mOutlineBottom,
++                            mOutlineRadius);
++                }
++            };
++
++    private final Callback<Boolean> mBooleanRefresh = (unused) -> refresh();
++    private final Callback<BottomControlsCoordinator> mAppBarRefresh =
++            (coordinator) -> {
++                mAppBar = coordinator;
++                refresh();
++            };
++    private final KeyboardVisibilityListener mKeyboardListener =
++            (showing) -> {
++                mKeyboardShowing = showing;
++                refresh();
++            };
++    private final OnSharedPreferenceChangeListener mPreferenceListener =
++            (prefs, key) -> {
++                if (ChromePreferenceKeys.BARE_SCROLL_BEHAVIOR.equals(key)
++                        || ChromePreferenceKeys.BARE_TOOLBAR_ALWAYS_VISIBLE.equals(key)
++                        || ChromePreferenceKeys.TOOLBAR_TOP_ANCHORED.equals(key)) {
++                    refresh();
++                }
++            };
++
++    private boolean mDestroyed;
++    private boolean mApplied;
++    private boolean mKeyboardShowing;
++    private boolean mOriginOnly;
++    private boolean mSceneSuppressedByUs;
++    private boolean mCaptureHeld;
++    private boolean mSceneGuard;
++    private boolean mLiveView;
++    private boolean mAwaitingLayout;
++    private float mProgress;
++    private float mRestTranslation;
++    private boolean mOriginClipOpen;
++    private boolean mProgressLineMoved;
++    private int mOutlineLeft;
++    private int mOutlineTop;
++    private int mOutlineRight;
++    private int mOutlineBottom;
++    private float mOutlineRadius;
++
++    public BareFloatingPillController(
++            Context context,
++            LocationBar locationBar,
++            View toolbar,
++            ControlContainer controlContainer,
++            BrowserControlsSizer sizer,
++            BottomControlsStacker stacker,
++            SettableNonNullObservableSupplier<Boolean> suppressToolbarSceneLayer,
++            KeyboardVisibilityDelegate keyboardDelegate,
++            NonNullObservableSupplier<Boolean> formFieldFocused,
++            NonNullObservableSupplier<Boolean> omniboxFocused,
++            NonNullObservableSupplier<Boolean> tabSwitcherShowing,
++            NonNullObservableSupplier<Boolean> persistentFullscreen,
++            MonotonicObservableSupplier<BottomControlsCoordinator> appBarSupplier,
++            @Nullable View progressBarContainer,
++            BooleanSupplier urlBarFocused,
++            Runnable expandControls) {
++        mLocationBar = locationBar;
++        mToolbar = toolbar;
++        mControlContainer = controlContainer;
++        mSizer = sizer;
++        mStacker = stacker;
++        mSuppressToolbarSceneLayer = suppressToolbarSceneLayer;
++        mKeyboardDelegate = keyboardDelegate;
++        mFormFieldFocused = formFieldFocused;
++        mOmniboxFocused = omniboxFocused;
++        mTabSwitcherShowing = tabSwitcherShowing;
++        mPersistentFullscreen = persistentFullscreen;
++        mAppBarSupplier = appBarSupplier;
++        mProgressBarContainer = progressBarContainer;
++        mUrlBarFocused = urlBarFocused;
++        mExpandControls = expandControls;
++        mPreferences = ContextUtils.getAppSharedPreferences();
++
++        mPillHeightPx =
++                context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_height);
++        mTouchHeightPx =
++                context.getResources()
++                        .getDimensionPixelSize(R.dimen.bare_floating_pill_touch_height);
++        mMinWidthPx =
++                context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_min_width);
++        mMaxWidthPx =
++                context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_max_width);
++        mLockPadPx =
++                context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_lock_pad);
++        mSideMarginPx =
++                context.getResources()
++                        .getDimensionPixelSize(R.dimen.bare_floating_pill_side_margin);
++
++        mHomeButton = toolbar.findViewById(R.id.home_button);
++        mBackButton = toolbar.findViewById(R.id.back_button);
++        mToolbarButtons = toolbar.findViewById(R.id.toolbar_buttons);
++
++        mSizer.addObserver(this);
++        mFormFieldFocused.addSyncObserver(mBooleanRefresh);
++        mOmniboxFocused.addSyncObserver(mBooleanRefresh);
++        mTabSwitcherShowing.addSyncObserver(mBooleanRefresh);
++        mPersistentFullscreen.addSyncObserver(mBooleanRefresh);
++        mAppBarSupplier.addSyncObserverAndCallIfNonNull(mAppBarRefresh);
++        mKeyboardDelegate.addKeyboardVisibilityListener(mKeyboardListener);
++        mPreferences.registerOnSharedPreferenceChangeListener(mPreferenceListener);
++        mKeyboardShowing = mKeyboardDelegate.isKeyboardShowing(mControlContainer.getView());
++        mShowLiveToolbar =
++                () -> {
++                    if (mDestroyed) return;
++                    if (mProgress <= 0f && mSizer.getBottomControlOffset() == 0) return;
++                    ensureLiveViewsVisible();
++                };
++        mSuppressToolbarSceneLayer.addSyncObserver(mSceneSuppressionObserver);
++        refresh();
++    }
++
++    public void destroy() {
++        if (mDestroyed) return;
++        mDestroyed = true;
++        mSuppressToolbarSceneLayer.removeObserver(mSceneSuppressionObserver);
++        holdToolbarCapture(false);
++        mSizer.removeObserver(this);
++        mFormFieldFocused.removeObserver(mBooleanRefresh);
++        mOmniboxFocused.removeObserver(mBooleanRefresh);
++        mTabSwitcherShowing.removeObserver(mBooleanRefresh);
++        mPersistentFullscreen.removeObserver(mBooleanRefresh);
++        mAppBarSupplier.removeObserver(mAppBarRefresh);
++        mKeyboardDelegate.removeKeyboardVisibilityListener(mKeyboardListener);
++        mPreferences.unregisterOnSharedPreferenceChangeListener(mPreferenceListener);
++        mStacker.setRetainedScrollOffHeight(0);
++        resetVisuals(/* yieldLocationBar= */ yieldingToKeyboard());
++        removeOverlay(mTapCatcher);
++        removeOverlay(mAppBarOverlay);
++    }
++
++    @Override
++    public void onControlsOffsetChanged(
++            int topOffset,
++            int topControlsMinHeightOffset,
++            boolean topControlsMinHeightChanged,
++            int bottomOffset,
++            int bottomControlsMinHeightOffset,
++            boolean bottomControlsMinHeightChanged,
++            boolean requestNewFrame,
++            boolean isVisibilityForced) {
++        refresh();
++    }
++
++    @Override
++    public void onBottomControlsHeightChanged(
++            int bottomControlsHeight, int bottomControlsMinHeight) {
++        refresh();
++    }
++
++    @Override
++    public void onControlsPositionChanged(int controlsPosition) {
++        refresh();
++    }
++
++    @Override
++    public void onAndroidControlsVisibilityChanged(int visibility) {
++        if (!mDestroyed && mApplied && visibility != View.VISIBLE && mProgress > 0f) {
++            ensureLiveViewsVisible();
++        }
++    }
++
++    private void refresh() {
++        if (mDestroyed) return;
++        boolean want = shouldUsePill();
++        mStacker.setRetainedScrollOffHeight(want ? mTouchHeightPx : 0);
++        // Viz scrolls the captured toolbar as soon as the finger moves, before a Java offset
++        // arrives. Hide that bitmap for the whole time the pill can show, including at rest.
++        holdToolbarCapture(want);
++        syncSceneSuppression(want);
++        if (!want) {
++            if (mApplied) resetVisuals(yieldingToKeyboard());
++            return;
++        }
++        mApplied = true;
++        apply(progress());
++    }
++
++    /** Pill mode is selected, the address bar is on the bottom, and nothing else owns the bar. */
++    private boolean shouldUsePill() {
++        if (ChromeSharedPreferences.getInstance()
++                        .readInt(ChromePreferenceKeys.BARE_SCROLL_BEHAVIOR, 0)
++                != SCROLL_PILL) {
++            return false;
++        }
++        if (AddressBarPreference.isToolbarConfiguredToShowOnTop()) return false;
++        if (mSizer.getControlsPosition() != ControlsPosition.BOTTOM) return false;
++        if (ChromeSharedPreferences.getInstance()
++                .readBoolean(ChromePreferenceKeys.BARE_TOOLBAR_ALWAYS_VISIBLE, false)) {
++            return false;
++        }
++        if (yieldingToKeyboard()) return false;
++        if (Boolean.TRUE.equals(mOmniboxFocused.get()) || mUrlBarFocused.getAsBoolean()) {
++            return false;
++        }
++        if (Boolean.TRUE.equals(mTabSwitcherShowing.get())) return false;
++        if (Boolean.TRUE.equals(mPersistentFullscreen.get())) return false;
++        return true;
++    }
++
++    /** The keyboard's own mini origin bar, or a focused form field, owns the location bar. */
++    private boolean yieldingToKeyboard() {
++        return mKeyboardShowing || Boolean.TRUE.equals(mFormFieldFocused.get());
++    }
++
++    private float progress() {
++        int span = mSizer.getBottomControlsHeight() - mSizer.getBottomControlsMinHeight();
++        if (span <= 0) return 0f;
++        float value = mSizer.getBottomControlOffset() / (float) span;
++        if (value < 0f) return 0f;
++        if (value > 1f) return 1f;
++        return value;
++    }
++
++    private void apply(float progress) {
++        mProgress = progress;
++        int toolbarWidth = mToolbar.getWidth();
++        int toolbarHeight = mToolbar.getHeight();
++        if (toolbarWidth <= 0 || toolbarHeight <= 0) {
++            if (!mAwaitingLayout) {
++                mAwaitingLayout = true;
++                mToolbar.post(
++                        () -> {
++                            mAwaitingLayout = false;
++                            refresh();
++                        });
++            }
++            return;
++        }
++
++        // The live view stays at its resting spot while viz scrolls a bitmap. Move it down with
++        // the offset so the clip lands in the strip that is still reserved.
++        parkToolbar(mSizer.getBottomControlOffset());
++
++        int pillWidth = pillWidth(toolbarWidth);
++        int visibleWidth = toolbarWidth + Math.round((pillWidth - toolbarWidth) * progress);
++        if (visibleWidth < 1) visibleWidth = 1;
++        int visibleHeight = toolbarHeight + Math.round((mPillHeightPx - toolbarHeight) * progress);
++        if (visibleHeight < 1) visibleHeight = 1;
++        // Width eases. Using the final width on the first frame cuts the icon off.
++        int left = Math.round((toolbarWidth - pillWidth) / 2f * progress);
++        int targetLeft = (toolbarWidth - pillWidth) / 2;
++        // Shrink toward the origin text. A clip pinned to the top of the toolbar cuts through
++        // the gray padding and leaves the domain on the bottom edge.
++        float pillTop = originCenterY() - visibleHeight / 2f;
++        int clipTop = Math.round(pillTop * progress);
++        if (progress <= 0f) {
++            mToolbar.setClipToOutline(false);
++        } else {
++            mOutlineLeft = left;
++            mOutlineTop = clipTop;
++            mOutlineRight = left + visibleWidth;
++            mOutlineBottom = clipTop + visibleHeight;
++            mOutlineRadius = visibleHeight / 2f;
++            mToolbar.setOutlineProvider(mOutlineProvider);
++            mToolbar.setClipToOutline(true);
++            mToolbar.invalidateOutline();
++        }
++        seatAboveNavigation(clipTop, visibleHeight, progress);
++
++        // Origin-only changes the url width on the next layout. Measure the icon after that,
++        // or the shift is applied on top of the recentered text.
++        boolean originChanged = mOriginOnly != (progress > 0f);
++        setOriginOnly(progress > 0f);
++        if (originChanged && progress > 0f) {
++            mToolbar.post(
++                    () -> {
++                        if (!mDestroyed && mApplied) apply(mProgress);
++                    });
++        } else {
++            placeOrigin(progress, targetLeft, pillWidth);
++        }
++        float buttonAlpha = 1f - progress;
++        setAlpha(mHomeButton, buttonAlpha);
++        setAlpha(mBackButton, buttonAlpha);
++        setAlpha(mToolbarButtons, buttonAlpha);
++        fadeAppBar(buttonAlpha);
++        boolean showCatcher = progress > 0.5f;
++        if (showCatcher) {
++            if (mTapCatcher == null) mTapCatcher = installTapCatcher(mToolbar);
++            if (mAppBar != null && mAppBarOverlay == null) {
++                ensureAppBarOverlay(mAppBar.getRootView());
++            }
++        }
++        setCatcherShown(mTapCatcher, showCatcher);
++        setCatcherShown(mAppBarOverlay, showCatcher);
++        placeProgressLine(left, visibleWidth, visibleHeight, clipTop, progress);
++        setLiveView(progress > 0f);
++        // The captured bitmap is already suppressed. Keep the live view up or the bar disappears.
++        showLiveToolbar(progress);
++    }
++
++    private Runnable mShowLiveToolbar;
++
++    private float restTranslation() {
++        if (mStacker.isLayerVisible(LayerType.BOTTOM_TOOLBAR)) {
++            return mStacker.getLayerRestingOffset(LayerType.BOTTOM_TOOLBAR);
++        }
++        return mRestTranslation;
++    }
++
++    private void parkToolbar(int offset) {
++        View container = mControlContainer.getView();
++        float rest = restTranslation();
++        mRestTranslation = rest;
++        container.setTranslationY(rest + offset);
++    }
++
++    private void ensureLiveViewsVisible() {
++        mControlContainer.getView().setVisibility(View.VISIBLE);
++        if (mProgressBarContainer != null) {
++            View bar = mProgressBarContainer.findViewById(R.id.toolbar_progress_bar);
++            if (bar != null && bar.getVisibility() != View.VISIBLE) {
++                bar.setVisibility(View.VISIBLE);
++            }
++        }
++    }
++
++    private void showLiveToolbar(float progress) {
++        View container = mControlContainer.getView();
++        container.removeCallbacks(mShowLiveToolbar);
++        if (progress <= 0f && mSizer.getBottomControlOffset() == 0) return;
++        ensureLiveViewsVisible();
++        // The controls manager posts the hide for the next frame. Post after it.
++        container.postOnAnimation(mShowLiveToolbar);
++    }
++
++    private void placeOrigin(float progress, int clipLeft, int clipWidth) {
++        View location = mLocationBar.getContainerView();
++        TextView url = findUrlText(location);
++        View status = findNamed(location, "StatusView");
++        zeroShift(location.findViewById(FAVICON_ID));
++        zeroShift(location.findViewById(LOCK_ID));
++        if (progress <= 0f || url == null || url.getWidth() == 0) {
++            if (status != null) zeroShift(status);
++            if (url != null && url.getTranslationX() != 0f) url.setTranslationX(0f);
++            setOriginClipping(location, false);
++            return;
++        }
++        float[] bounds = originIconBounds(location);
++        float textWidth = measureOrigin(location);
++        if (textWidth < 1f) textWidth = url.getWidth();
++        float dxUrl = 0f;
++        float dxIcon = 0f;
++        float dyIcon = 0f;
++        if (bounds != null && status != null) {
++            float groupWidth = bounds[2] - bounds[0];
++            float gap = iconGap(groupWidth);
++            float clipCenter = clipLeft + clipWidth / 2f;
++            float textLeft = clipCenter - textWidth / 2f + (groupWidth + gap) / 2f;
++            float iconLeft = textLeft - gap - groupWidth;
++            float textStart = layoutX(url) + url.getCompoundPaddingStart() - url.getScrollX();
++            dxUrl = (textLeft - textStart) * progress;
++            dxIcon = (iconLeft - bounds[0]) * progress;
++            float iconCenterY = (bounds[1] + bounds[3]) / 2f;
++            float urlCenterY = layoutY(url) + url.getHeight() / 2f;
++            dyIcon = (urlCenterY - iconCenterY) * progress;
++        }
++        if (status != null) {
++            if (status.getTranslationX() != dxIcon) status.setTranslationX(dxIcon);
++            if (status.getTranslationY() != dyIcon) status.setTranslationY(dyIcon);
++        }
++        if (url.getTranslationX() != dxUrl) url.setTranslationX(dxUrl);
++        setOriginClipping(location, bounds != null);
++    }
++
++    /** Lock and site-icon bounds in toolbar coordinates, or null when neither is drawn. */
++    private @Nullable float[] originIconBounds(View location) {
++        float left = Float.POSITIVE_INFINITY;
++        float top = Float.POSITIVE_INFINITY;
++        float right = Float.NEGATIVE_INFINITY;
++        float bottom = Float.NEGATIVE_INFINITY;
++        boolean any = false;
++        for (int id : new int[] {FAVICON_ID, LOCK_ID}) {
++            View icon = location.findViewById(id);
++            if (!isDrawnIcon(icon)) continue;
++            any = true;
++            float x = layoutX(icon);
++            float y = layoutY(icon);
++            if (x < left) left = x;
++            if (y < top) top = y;
++            if (x + icon.getWidth() > right) right = x + icon.getWidth();
++            if (y + icon.getHeight() > bottom) bottom = y + icon.getHeight();
++        }
++        if (!any) return null;
++        return new float[] {left, top, right, bottom};
++    }
++
++    private static boolean isDrawnIcon(@Nullable View view) {
++        return view != null
++                && view.getVisibility() == View.VISIBLE
++                && view.getWidth() > 0
++                && view.getHeight() > 0;
++    }
++
++    private static void zeroShift(@Nullable View view) {
++        if (view == null) return;
++        if (view.getTranslationX() != 0f) view.setTranslationX(0f);
++        if (view.getTranslationY() != 0f) view.setTranslationY(0f);
++    }
++
++    /**
++     * The icon is clipped by the location bar once it leaves that view. The toolbar outline is
++     * the clip that should win.
++     */
++    private void setOriginClipping(View location, boolean open) {
++        if (mOriginClipOpen == open) return;
++        mOriginClipOpen = open;
++        View view = location;
++        while (view != null && view != mToolbar) {
++            if (view instanceof ViewGroup group) group.setClipChildren(!open);
++            view = view.getParent() instanceof View parent ? parent : null;
++        }
++    }
++
++    private float layoutX(View target) {
++        int[] toolbarAt = new int[2];
++        int[] at = new int[2];
++        mToolbar.getLocationInWindow(toolbarAt);
++        target.getLocationInWindow(at);
++        float translation = 0f;
++        View view = target;
++        while (view != null && view != mToolbar) {
++            translation += view.getTranslationX();
++            view = view.getParent() instanceof View parent ? parent : null;
++        }
++        return at[0] - translation - toolbarAt[0];
++    }
++
++    private float layoutY(View target) {
++        int[] toolbarAt = new int[2];
++        int[] at = new int[2];
++        mToolbar.getLocationInWindow(toolbarAt);
++        target.getLocationInWindow(at);
++        float translation = 0f;
++        View view = target;
++        while (view != null && view != mToolbar) {
++            translation += view.getTranslationY();
++            view = view.getParent() instanceof View parent ? parent : null;
++        }
++        return at[1] - translation - toolbarAt[1];
++    }
++
++    private static @Nullable View findNamed(View view, String className) {
++        if (view.getClass().getSimpleName().contains(className)) return view;
++        if (view instanceof ViewGroup group) {
++            for (int i = 0; i < group.getChildCount(); i++) {
++                View found = findNamed(group.getChildAt(i), className);
++                if (found != null) return found;
++            }
++        }
++        return null;
++    }
++
++    /** Origin-text center in toolbar coordinates, with translation removed. */
++    private float originCenterY() {
++        TextView url = findUrlText(mLocationBar.getContainerView());
++        if (url == null || url.getHeight() == 0 || mToolbar.getHeight() == 0) {
++            return mToolbar.getHeight() / 2f;
++        }
++        int[] toolbarAt = new int[2];
++        int[] urlAt = new int[2];
++        mToolbar.getLocationInWindow(toolbarAt);
++        url.getLocationInWindow(urlAt);
++        float center = urlAt[1] + url.getHeight() / 2f;
++        float translation = 0f;
++        View view = url;
++        while (view != null && view != mToolbar) {
++            translation += view.getTranslationY();
++            view = view.getParent() instanceof View parent ? parent : null;
++        }
++        return center - translation - toolbarAt[1];
++    }
++
++    /**
++     * Scroll parking lands the clip under the navigation bar. Move it up by only the overflow,
++     * and never higher than the bar's resting translation.
++     */
++    private void seatAboveNavigation(int clipTop, int clipHeight, float progress) {
++        if (progress <= 0f || clipHeight <= 0) return;
++        View container = mControlContainer.getView();
++        View root = container.getRootView();
++        int[] toolbarAt = new int[2];
++        mToolbar.getLocationInWindow(toolbarAt);
++        if (toolbarAt[1] <= 0 || root.getHeight() <= 0) return;
++        float clipBottom = toolbarAt[1] + clipTop + clipHeight;
++        float limit = root.getHeight() - navigationInset(container);
++        float extra = limit - clipBottom;
++        if (extra >= -1f) return;
++        float next = container.getTranslationY() + extra;
++        if (next < mRestTranslation) next = mRestTranslation;
++        container.setTranslationY(next);
++    }
++
++    private int navigationInset(View view) {
++        WindowInsets insets = view.getRootWindowInsets();
++        if (insets == null) return 0;
++        return WindowInsetsCompat.toWindowInsetsCompat(insets, view.getRootView())
++                .getInsets(WindowInsetsCompat.Type.systemBars())
++                .bottom;
++    }
++
++    private int measureOrigin(View location) {
++        TextView url = findUrlText(location);
++        UrlBarData data = mLocationBar.getUrlBarData();
++        if (url == null || data == null) return mMinWidthPx;
++        CharSequence shown = url.getText();
++        if (shown == null) return mMinWidthPx;
++        int start = 0;
++        int end = shown.length();
++        if (data.originEndIndex > data.originStartIndex
++                && data.originStartIndex >= 0
++                && data.originEndIndex <= shown.length()) {
++            start = data.originStartIndex;
++            end = data.originEndIndex;
++        }
++        return (int) url.getPaint().measureText(shown, start, end);
++    }
++
++    private static @Nullable TextView findUrlText(View view) {
++        if (view instanceof TextView text && view.getClass().getSimpleName().contains("UrlBar")) {
++            return text;
++        }
++        if (view instanceof ViewGroup group) {
++            for (int i = 0; i < group.getChildCount(); i++) {
++                TextView found = findUrlText(group.getChildAt(i));
++                if (found != null) return found;
++            }
++        }
++        return null;
++    }
++
++    private float iconGap(float groupWidth) {
++        return Math.max(mPillHeightPx / 5f, (mLockPadPx - groupWidth) / 2f);
++    }
++
++    private int pillWidth(int toolbarWidth) {
++        View location = mLocationBar.getContainerView();
++        int text = measureOrigin(location);
++        int pad = mPillHeightPx;
++        float[] bounds = originIconBounds(location);
++        if (bounds != null) {
++            float group = bounds[2] - bounds[0];
++            int needed = Math.round(group + iconGap(group)) + mPillHeightPx;
++            if (needed > pad) pad = needed;
++        } else if (mLockPadPx > pad) {
++            pad = mLockPadPx;
++        }
++        int width = text + pad;
++        int max = Math.min(mMaxWidthPx, Math.max(mMinWidthPx, toolbarWidth - mSideMarginPx));
++        if (width < mMinWidthPx) width = mMinWidthPx;
++        if (width > max) width = max;
++        return width;
++    }
++
++    private void placeProgressLine(
++            int clipLeft, int clipWidth, int clipHeight, int clipTop, float progress) {
++        View container = mProgressBarContainer;
++        if (container == null) return;
++        if (progress <= 0f || container.getWidth() <= 0) {
++            if (!mProgressLineMoved) return;
++            mProgressLineMoved = false;
++            container.setTranslationX(0f);
++            container.setScaleX(1f);
++            container.setTranslationZ(0f);
++            if (mStacker.isLayerVisible(LayerType.PROGRESS_BAR)) {
++                container.setTranslationY(mStacker.getLayerRestingOffset(LayerType.PROGRESS_BAR));
++            }
++            return;
++        }
++        int[] toolbarOnScreen = new int[2];
++        int[] barOnScreen = new int[2];
++        mToolbar.getLocationInWindow(toolbarOnScreen);
++        container.getLocationInWindow(barOnScreen);
++        float baseX = barOnScreen[0] - container.getTranslationX();
++        float baseY = barOnScreen[1] - container.getTranslationY();
++        // Inset by the pill corner radius so the progress line stays on the flat bottom edge.
++        int inset = Math.min(clipWidth / 4, Math.round((clipHeight / 2f) * progress));
++        int lineWidth = Math.max(1, clipWidth - inset * 2);
++        float targetX = toolbarOnScreen[0] + clipLeft + inset;
++        float targetY = toolbarOnScreen[1] + clipTop + clipHeight - container.getHeight();
++        container.setPivotX(0f);
++        container.setScaleX(lineWidth / (float) container.getWidth());
++        container.setTranslationX(targetX - baseX);
++        container.setTranslationY(targetY - baseY);
++        container.setTranslationZ(mControlContainer.getView().getZ() + 1f);
++        mProgressLineMoved = true;
++    }
++
++    private void setOriginOnly(boolean originOnly) {
++        if (mOriginOnly == originOnly) return;
++        mOriginOnly = originOnly;
++        mLocationBar.setShowOriginOnly(originOnly);
++        mLocationBar.setUrlBarUsesSmallText(originOnly);
++        mLocationBar.setMiniOriginMode(originOnly);
++    }
++
++    private final Callback<Boolean> mSceneSuppressionObserver = this::onSceneSuppressionChanged;
++
++    private void onSceneSuppressionChanged(Boolean shown) {
++        if (mDestroyed || mSceneGuard || !shouldUsePill()) return;
++        if (Boolean.TRUE.equals(shown)) return;
++        mSceneGuard = true;
++        mSuppressToolbarSceneLayer.set(true);
++        mSceneGuard = false;
++        mSceneSuppressedByUs = true;
++    }
++
++    /** The captured toolbar stays hidden for the whole pill mode, not only while progress > 0. */
++    private void syncSceneSuppression(boolean pill) {
++        if (pill) {
++            mSceneSuppressedByUs = true;
++            if (!Boolean.TRUE.equals(mSuppressToolbarSceneLayer.get())) {
++                mSuppressToolbarSceneLayer.set(true);
++            }
++            return;
++        }
++        if (yieldingToKeyboard()) {
++            mSceneSuppressedByUs = false;
++            return;
++        }
++        if (!mSceneSuppressedByUs) return;
++        mSceneSuppressedByUs = false;
++        mSuppressToolbarSceneLayer.set(false);
++    }
++
++    /** Stop new captures while the pill is active so a stale full-bar bitmap cannot come back. */
++    private void holdToolbarCapture(boolean hold) {
++        if (mCaptureHeld == hold) return;
++        mCaptureHeld = hold;
++        if (!(mControlContainer instanceof ToolbarControlContainer container)) return;
++        if (hold) {
++            container.setReadyForBitmapCapture(false);
++            container.getToolbarResourceAdapter().dropCachedBitmap();
++            return;
++        }
++        container.setReadyForBitmapCapture(true);
++        container.getToolbarResourceAdapter().invalidate(null);
++    }
++
++    private void setLiveView(boolean live) {
++        if (mLiveView == live) return;
++        mLiveView = live;
++        if (mAppBar != null) mAppBar.setShowLiveViewWhileOffset(live);
++    }
++
++    private void fadeAppBar(float alpha) {
++        if (mAppBar == null) return;
++        mAppBar.getRootView().setAlpha(alpha);
++    }
++
++    private void setCatcherShown(@Nullable View catcher, boolean shown) {
++        if (catcher == null) return;
++        int visibility = shown ? View.VISIBLE : View.GONE;
++        if (catcher.getVisibility() == visibility) return;
++        catcher.setVisibility(visibility);
++        if (shown) catcher.bringToFront();
++    }
++
++    private void resetVisuals(boolean yieldLocationBar) {
++        mApplied = false;
++        mProgress = 0f;
++        mToolbar.setClipToOutline(false);
++        setAlpha(mHomeButton, 1f);
++        setAlpha(mBackButton, 1f);
++        setAlpha(mToolbarButtons, 1f);
++        if (mAppBar != null) mAppBar.getRootView().setAlpha(1f);
++        setCatcherShown(mTapCatcher, false);
++        setCatcherShown(mAppBarOverlay, false);
++        placeProgressLine(0, 0, 0, 0, 0f);
++        setLiveView(false);
++        placeOrigin(0f, 0, 0);
++        if (!yieldLocationBar) {
++            if (mStacker.isLayerVisible(LayerType.BOTTOM_TOOLBAR)) {
++                mControlContainer.getView().setTranslationY(restTranslation());
++            }
++            View location = mLocationBar.getContainerView();
++            location.setTranslationX(0f);
++            location.setTranslationY(0f);
++            setOriginOnly(false);
++            syncSceneSuppression(false);
++        } else {
++            // The keyboard mini origin bar writes the same supplier. Leave its value in place.
++            mSceneSuppressedByUs = false;
++            mOriginOnly = false;
++        }
++    }
++
++    private @Nullable View installTapCatcher(View toolbar) {
++        if (!(toolbar instanceof ViewGroup group)) return null;
++        View catcher = new View(toolbar.getContext());
++        catcher.setContentDescription(
++                toolbar.getContext().getString(R.string.bare_floating_pill_show));
++        catcher.setOnClickListener((view) -> mExpandControls.run());
++        catcher.setVisibility(View.GONE);
++        group.addView(
++                catcher,
++                new FrameLayout.LayoutParams(
++                        FrameLayout.LayoutParams.MATCH_PARENT,
++                        FrameLayout.LayoutParams.MATCH_PARENT));
++        return catcher;
++    }
++
++    private void ensureAppBarOverlay(View root) {
++        if (mAppBarOverlay != null) return;
++        // Attach inside the fixed-height slot, not the wrap_content root, so a MATCH_PARENT
++        // overlay never expands the bottom app bar container to full screen height.
++        View slot = root.findViewById(R.id.bottom_container_slot);
++        if (!(slot instanceof ViewGroup group)) return;
++        ViewGroup.LayoutParams lp = group.getLayoutParams();
++        if (lp == null || lp.height <= 0) return;
++        View overlay = new View(group.getContext());
++        overlay.setOnClickListener((view) -> mExpandControls.run());
++        overlay.setVisibility(View.GONE);
++        group.addView(
++                overlay,
++                new FrameLayout.LayoutParams(
++                        FrameLayout.LayoutParams.MATCH_PARENT,
++                        FrameLayout.LayoutParams.MATCH_PARENT));
++        mAppBarOverlay = overlay;
++    }
++
++    private static void removeOverlay(@Nullable View overlay) {
++        if (overlay != null && overlay.getParent() instanceof ViewGroup parent) {
++            parent.removeView(overlay);
++        }
++    }
++
++    private static void setAlpha(@Nullable View view, float alpha) {
++        if (view != null && view.getAlpha() != alpha) view.setAlpha(alpha);
++    }
++}
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsCoordinator.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsCoordinator.java
+index 9578b8bc36..ad55694e24 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsCoordinator.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsCoordinator.java
+@@ -235,6 +235,20 @@ public class BottomControlsCoordinator implements BackPressHandler {
+         mNativeInitializedSupplier.set(true);
+     }
+ 
++    /** The view whose alpha fades the bottom-bar buttons while a pill is collapsing. */
++    public View getRootView() {
++        return mRootFrameLayout;
++    }
++
++    /**
++     * Show the live Android view while the controls are offset, and do not draw the captured
++     * bitmap. Layer height is unchanged.
++     */
++    public void setShowLiveViewWhileOffset(boolean show) {
++        if (mIsDestroyed) return;
++        mMediator.setShowLiveViewWhileOffset(show);
++    }
++
+     /** Clean up any state when the bottom controls component is destroyed. */
+     public void destroy() {
+         mIsDestroyed = true;
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsMediator.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsMediator.java
+index b4ca46ca2d..d066f01dac 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsMediator.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/bottom/BottomControlsMediator.java
+@@ -115,6 +115,12 @@ class BottomControlsMediator
+     /** The bottom controls visibility. */
+     private boolean mIsBottomControlsVisible;
+ 
++    /**
++     * Draw the Android view, faded by its alpha, while the controls are offset. The captured
++     * bitmap stays hidden. The layer stays visible so its height is not dropped.
++     */
++    private boolean mShowLiveViewWhileOffset;
++
+     /** The height of the bottom bar in pixels, not including the top shadow. */
+     private int mBottomControlsHeight;
+ 
+@@ -427,12 +433,23 @@ class BottomControlsMediator
+         return mBottomControlsHeight;
+     }
+ 
+-    boolean isCompositedViewVisible() {
++    private boolean canShowBottomControls() {
+         return mIsBottomControlsVisible
+                 && (!mIsKeyboardVisible || mKeepRowForOmnibox)
+                 && !isInFullscreenMode();
+     }
+ 
++    boolean isCompositedViewVisible() {
++        return canShowBottomControls() && !mShowLiveViewWhileOffset;
++    }
++
++    void setShowLiveViewWhileOffset(boolean show) {
++        if (mShowLiveViewWhileOffset == show) return;
++        mShowLiveViewWhileOffset = show;
++        updateCompositedViewVisibility();
++        updateAndroidViewVisibility();
++    }
++
+     /** Bare: the address bar gained or lost focus. */
+     void onOmniboxFocusChanged(boolean focused) {
+         mKeepRowForOmnibox = focused || mIsKeyboardVisible;
+@@ -484,17 +501,20 @@ class BottomControlsMediator
+                 browserControls instanceof BrowserControlsVisibilityManager manager
+                         && manager.offsetOverridden();
+         final boolean visible =
+-                isCompositedViewVisible()
++                canShowBottomControls()
+                         && (mOverlayPanelState == PanelState.CLOSED
+                                 || mOverlayPanelState == PanelState.PEEKED)
+                         && !mIsInSwipeLayout
+-                        && (browserControls.getBottomControlOffset() == 0 || offsetOverridden);
++                        && (browserControls.getBottomControlOffset() == 0
++                                || offsetOverridden
++                                || mShowLiveViewWhileOffset);
+         // Defer showing the Android view until scrolling stops, but only while the browser-level
+         // constraints still allow the controls to scroll (BOTH). This mirrors
+         // BrowserControlsManager#updateVisibility: when something forces the controls SHOWN
+         // mid-scroll (e.g. a Message or bottom sheet), the controls animate in and the view must
+         // become interactive immediately rather than at the end of the fling.
+         if (visible
++                && !mShowLiveViewWhileOffset
+                 && ChromeFeatureList.sBottomControlsJankImprovement.isEnabled()
+                 && mContentViewScrolling
+                 && mBrowserControlsVisibilityDelegate.get() == BrowserControlsState.BOTH
+@@ -586,7 +606,7 @@ class BottomControlsMediator
+ 
+     @Override
+     public @LayerVisibility int getLayerVisibility() {
+-        return isCompositedViewVisible() ? LayerVisibility.VISIBLE : LayerVisibility.HIDDEN;
++        return canShowBottomControls() ? LayerVisibility.VISIBLE : LayerVisibility.HIDDEN;
+     }
+ 
+     @Override
