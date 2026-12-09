@@ -1,0 +1,434 @@
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+index 4ec38b615a..73819a0c4c 100755
+--- a/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawer.java
+@@ -176,6 +176,32 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+      * is clamped at 0, and a bounce there would only hold the sheet parked longer.
+      */
+     private static final float SHEET_SETTLE_DAMPING = 0.8f;
++
++    /**
++     * Morph "matched": a bottom-bar sheet starts on the address bar. At progress 0 the card's
++     * top is the bar's top and the search field sits on the bar's field, so the first pixel of
++     * a pull covers the bar with a field that looks like it. False restores the card rising
++     * from the bar's bottom edge.
++     */
++    static final boolean MORPH_MATCHED = true;
++
++    /**
++     * Morph "bar-face": over the first {@link #BAR_FACE_END} of progress the card's top shows
++     * a drawing of the real address bar, made with View.draw from the same view the
++     * compositor's toolbar texture comes from. It fades into the search field on the way up
++     * and back out of it on the way down, so a close ends on the bar's own pixels. False
++     * leaves the matched field alone.
++     */
++    static final boolean MORPH_BAR_FACE = true;
++
++    static final float BAR_FACE_END = 0.12f;
++
++    /**
++     * Below this progress the face is fully opaque and pinned to the bar's own rect, so the
++     * last frames of a close (the window can go while progress is still a little above 0)
++     * show the bar exactly where the real bar is.
++     */
++    static final float BAR_FACE_HOLD = 0.02f;
+     private static final float SHEET_FULL_GAP_DP = 8f;
+     // Clearance under a bottom-bar sheet so its action row, and the 48dp touch
+     // target of every button in that row, stays clear of the toolbar. A top-bar
+@@ -251,6 +277,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+     private @Nullable Window mBlurClearedWindow;
+     private @Nullable View mScrim;
+     private @Nullable Panel mPanel;
++    private @Nullable BitmapDrawable mBarFace;
++    private boolean mBarFaceStale = true;
++    private int mBarFaceTopOnScreen = Integer.MIN_VALUE;
++    /**
++     * Matched morph: the part of the last {@link #sheetTravelReserve()} that covers the bar.
++     * It adds height at progress 0 but is not padding: the rows still end on the slot.
++     */
++    private int mMatchedCover;
+     private @Nullable RecyclerView mList;
+     private @Nullable LinearLayoutManager mLayoutManager;
+     private @Nullable TextView mCount;
+@@ -500,6 +534,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             this::onSafetyWindowFocus;
+     // Lets tests stand in for a device that can blur behind windows.
+     private static @Nullable Boolean sGlassForTesting;
++    private static boolean sDeferCloseDismiss = true;
+     /** Test stand-in for PixelCopy. Null in production. */
+     private static @Nullable StatusBandCopierForTesting sStatusBandCopierForTesting;
+     /** Test clock for the 48 ms copy hold. Null uses {@link SystemClock}. */
+@@ -892,6 +927,12 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         return sheetTravelReserve();
+     }
+ 
++    /** Matched morph: the part of the reserve that covers the bar, freshly measured. */
++    int matchedCoverForTesting() {
++        sheetTravelReserve();
++        return mMatchedCover;
++    }
++
+     /** Visual top {@link #layoutSheetPanel} would give, parent coordinates, translation 0. */
+     int progressPanelTopForTesting() {
+         FrameLayout root = mRoot;
+@@ -995,6 +1036,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         sGlassForTesting = glass;
+     }
+ 
++    /** Off in unit tests that expect the sheet window to go in the same call as the close. */
++    static void setDeferCloseDismissForTesting(boolean defer) {
++        sDeferCloseDismiss = defer;
++    }
++
+     static void setStatusBandCopierForTesting(@Nullable StatusBandCopierForTesting copier) {
+         sStatusBandCopierForTesting = copier;
+     }
+@@ -1295,7 +1341,11 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         if (glass != null && glass.isShowing()) {
+             // No exit animation: the parked morph already matches the bar.
+             killWindowAnimations(glass.getWindow());
+-            glass.dismiss();
++            if (MORPH_BAR_FACE && sDeferCloseDismiss) {
++                dismissAfterClosedFrame(glass);
++            } else {
++                glass.dismiss();
++            }
+         }
+         restorePageCard();
+         releaseObservers();
+@@ -1304,6 +1354,29 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         releaseImeCloseBar(false);
+     }
+ 
++    /**
++     * The close's last progress (0, the bar picture on the bar) is applied in the same callback
++     * that ends the close. Dismissing there means that frame is never drawn, and the last frame
++     * the sheet window showed is the step before, a few pixels to some tens of pixels off the
++     * bar. Let the window draw the closed frame first, then dismiss it, unless it reopened.
++     */
++    private void dismissAfterClosedFrame(Dialog glass) {
++        Window window = glass.getWindow();
++        View decor = window == null ? null : window.getDecorView();
++        if (decor == null) {
++            glass.dismiss();
++            return;
++        }
++        decor.invalidate();
++        decor.postOnAnimation(
++                () ->
++                        decor.postOnAnimation(
++                                () -> {
++                                    if (mOpen || mProgress > 0f) return;
++                                    if (glass.isShowing()) glass.dismiss();
++                                }));
++    }
++
+     /** Releases everything. Called when the activity goes away. */
+     public void destroy() {
+         mHandlingDismiss = true;
+@@ -3069,6 +3142,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+      * measured, or this root does not contain that slot.
+      */
+     private int sheetTravelReserve() {
++        mMatchedCover = 0;
+         if (!isSheetChrome() || sheetFromTop()) return 0;
+         // A downward drag that has hidden the IME uses the keyboard-down slot,
+         // so one finger px is the same progress as a drag with the keyboard down.
+@@ -3105,7 +3179,137 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             }
+             if (rootBottom < contentBottom - slot + dp(8)) return 0;
+         }
+-        return slot;
++        mMatchedCover = matchedCoverPx(slot);
++        return slot + mMatchedCover;
++    }
++
++    /**
++     * Matched morph: extra height under the travel so the card's top at progress 0 is the
++     * address bar's top. 0 when the morph is off or the bar has not been laid out.
++     */
++    private int matchedCoverPx(int slot) {
++        // Prototype scope: the default layout with the five-button row. The minimal
++        // toolbar keeps the card rising from the bar's bottom edge.
++        if (!MORPH_MATCHED || slot <= 0 || bottomButtonBar() == null) return 0;
++        int rest = barRestBottomInset();
++        if (rest < 0 || mBarRestHeight <= 0) return 0;
++        return matchedCover(slot, rest + mBarRestHeight);
++    }
++
++    /** Bar face opacity: 1 at progress 0, 0 from {@link #BAR_FACE_END} up. */
++    static float barFaceAlpha(float progress) {
++        if (progress <= BAR_FACE_HOLD) return 1f;
++        if (progress >= BAR_FACE_END) return 0f;
++        return 1f - (progress - BAR_FACE_HOLD) / (BAR_FACE_END - BAR_FACE_HOLD);
++    }
++
++    /**
++     * The face's top in the panel: it rides the card's top, but never sits below the bar's resting
++     * place, so the frame the window goes on shows the face on the bar.
++     */
++    static int barFaceTop(int barTopInPanel) {
++        return Math.min(0, barTopInPanel);
++    }
++
++    /**
++     * Shows the bar face on the card's top below {@link #BAR_FACE_END}. A face is drawn once
++     * per entry into that range (a pull from the bar, or a close coming down), so it shows
++     * the bar as it is then: URL, progress, and trailing icons.
++     */
++    private void updateBarFace() {
++        Panel panel = mPanel;
++        // A settle to closed runs with mOpen false; the face must stay until progress 0.
++        boolean active = mOpen || mToolbarPulling || mProgress > 0f;
++        if (!MORPH_BAR_FACE
++                || panel == null
++                || !bottomBarLift()
++                || !active
++                || mProgress >= BAR_FACE_END) {
++            if (!active || mProgress >= BAR_FACE_END) mBarFaceStale = true;
++            removeBarFace();
++            return;
++        }
++        if (mBarFace == null || mBarFaceStale) captureBarFace(panel);
++        BitmapDrawable face = mBarFace;
++        if (face == null) return;
++        int pinTop = 0;
++        if (mBarFaceTopOnScreen != Integer.MIN_VALUE) {
++            int[] panelAt = new int[2];
++            panel.getLocationOnScreen(panelAt);
++            pinTop = barFaceTop(mBarFaceTopOnScreen - panelAt[1]);
++        }
++        Rect bounds = face.getBounds();
++        if (bounds.top != pinTop) {
++            face.setBounds(bounds.left, pinTop, bounds.right, pinTop + bounds.height());
++        }
++        face.setAlpha(Math.round(255f * barFaceAlpha(mProgress)));
++        panel.invalidate();
++    }
++
++    /** Draws control_container into a bitmap and lays it on the panel's top edge. */
++    private void captureBarFace(Panel panel) {
++        removeBarFace();
++        View bar = mActivity.findViewById(R.id.control_container);
++        if (bar == null || bar.getWidth() <= 0 || bar.getHeight() <= 0) return;
++        Bitmap bitmap;
++        try {
++            bitmap = Bitmap.createBitmap(bar.getWidth(), bar.getHeight(), Bitmap.Config.ARGB_8888);
++        } catch (OutOfMemoryError e) {
++            return;
++        }
++        bar.draw(new Canvas(bitmap));
++        int[] barAt = new int[2];
++        int[] panelAt = new int[2];
++        bar.getLocationOnScreen(barAt);
++        panel.getLocationOnScreen(panelAt);
++        int left = barAt[0] - panelAt[0];
++        BitmapDrawable face = new BitmapDrawable(mActivity.getResources(), bitmap);
++        face.setBounds(left, 0, left + bar.getWidth(), bar.getHeight());
++        panel.getOverlay().add(face);
++        mBarFace = face;
++        mBarFaceTopOnScreen = barAt[1];
++        mBarFaceStale = false;
++    }
++
++    private void removeBarFace() {
++        BitmapDrawable face = mBarFace;
++        if (face == null) return;
++        Panel panel = mPanel;
++        if (panel != null) panel.getOverlay().remove(face);
++        // Not recycled: the render thread may still hold the last frame that drew it.
++        mBarFace = null;
++    }
++
++    /** Pixels from the reserved slot's top up to the bar's top; never negative. */
++    static int matchedCover(int slot, int barTopFromBottom) {
++        if (slot <= 0 || barTopFromBottom <= slot) return 0;
++        return barTopFromBottom - slot;
++    }
++
++    /**
++     * Matched morph: top padding of the search row that puts the field's center on the
++     * location bar's center, measured from the bar's top. {@code fallback} when not laid out.
++     */
++    private int matchedFieldTopPx(int fallback) {
++        if (!MORPH_MATCHED || bottomButtonBar() == null) return fallback;
++        View bar = mActivity.findViewById(R.id.control_container);
++        View location = mActivity.findViewById(R.id.location_bar);
++        if (bar == null || location == null || bar.getHeight() <= 0 || location.getHeight() <= 0) {
++            return fallback;
++        }
++        int[] barAt = new int[2];
++        int[] locationAt = new int[2];
++        bar.getLocationOnScreen(barAt);
++        location.getLocationOnScreen(locationAt);
++        int center = locationAt[1] - barAt[1] + location.getHeight() / 2;
++        return matchedFieldTop(center, dp(40), bar.getHeight(), fallback);
++    }
++
++    /** Field top for a field of {@code fieldH} centered on {@code centerInBar}. */
++    static int matchedFieldTop(int centerInBar, int fieldH, int barH, int fallback) {
++        int top = centerInBar - fieldH / 2;
++        if (top < 0 || top + fieldH > barH) return fallback;
++        return top;
+     }
+ 
+     /**
+@@ -4338,6 +4542,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         refreshBottomSheetSurface();
+         applySheetNavigationBar();
+         updateSheetPanelZ();
++        updateBarFace();
+         sSuppressAddressBarTabSwipe = isSheetChrome() && (mOpen || mProgress > 0.001f);
+         View scrim = mScrim;
+         Panel panel = mPanel;
+@@ -5609,7 +5814,8 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+         }
+         int range = sheetRangeHeight();
+         float ratio =
+-                BareTabSheetSnap.clampMiddleRatio(middleContentHeightPx() / (float) range);
++                BareTabSheetSnap.clampMiddleRatio(
++                        Math.max(1, middleContentHeightPx() - mMatchedCover) / (float) range);
+         mMiddleStopRatio = ratio;
+         mMiddleMeasured = true;
+         return ratio;
+@@ -6165,12 +6371,14 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             panel.setLayoutParams(params);
+         }
+         // Inset the rows by the five-button slot. The panel background still fills it.
+-        int pad = sheetFromTop() ? panel.getPaddingBottom() : reserve;
++        // The matched cover is height above the rows, not padding under them.
++        int slotPad = Math.max(0, reserve - mMatchedCover);
++        int pad = sheetFromTop() ? panel.getPaddingBottom() : slotPad;
+         if (panel.getPaddingBottom() != pad) {
+             panel.setPadding(
+                     panel.getPaddingLeft(), panel.getPaddingTop(), panel.getPaddingRight(), pad);
+         }
+-        placeButtonClearBand(panel, reserve);
++        placeButtonClearBand(panel, slotPad);
+         reapplyImeCloseHold(panel);
+         applyCardShift(panel, range, reserve);
+     }
+@@ -7433,7 +7641,7 @@ public final class BareVerticalTabsDrawer implements BareTabSheetToolbarSwipe.Sh
+             detachFromParent(row);
+             panel.addView(row, 0);
+         }
+-        int top = dp(12);
++        int top = matchedFieldTopPx(dp(12));
+         int side = dp(12);
+         if (row.getPaddingTop() != top || row.getPaddingLeft() != side) {
+             row.setPadding(side, top, side, 0);
+diff --git a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+index 41bb704605..dd96e4b75f 100755
+--- a/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
++++ b/chrome/android/junit/src/org/chromium/chrome/browser/bare/BareVerticalTabsDrawerUnitTest.java
+@@ -120,6 +120,7 @@ public class BareVerticalTabsDrawerUnitTest {
+ 
+     @Before
+     public void setUp() {
++        BareVerticalTabsDrawer.setDeferCloseDismissForTesting(false);
+         // The drawer reads "Bare.Glass", a two-part key that the strict key checker rejects.
+         ChromeSharedPreferences.getInstance().disableKeyCheckerForTesting();
+         mActivityScenarioRule.getScenario().onActivity(activity -> mActivity = activity);
+@@ -11391,19 +11392,25 @@ public class BareVerticalTabsDrawerUnitTest {
+             int sheetTop = topOnScreen(panel);
+             where += " holderTop=" + holderTop + " actionsH=" + actions.getHeight();
+             where += " content=" + expected + " sheetTop=" + sheetTop;
++            // Matched morph: the bar cover is height the panel has at progress 0, so the
++            // middle stop needs the content less that cover.
++            int cover = mDrawer.matchedCoverForTesting();
+             assertEquals(
+-                    where,
+-                    BareTabSheetSnap.clampMiddleRatio(expected / (float) range),
++                    where + " cover=" + cover,
++                    BareTabSheetSnap.clampMiddleRatio((expected - cover) / (float) range),
+                     progress,
+                     0.01f);
+             // This fixture: lead-in 180, stride 420, action 216, content 1656,
+             // range 2348, ratio 0.705, sheet top 920.
+-            assertEquals(where, 180, holderTop);
++            // Matched morph: the 186 px bar cover leaves the travel (range 2162), the field
++            // centered on the bar's field trims the lead-in by 3 px, and the stop is
++            // (1653 - 186) / 2162. The sheet top moves 3 px, from 920 to 923.
++            assertEquals(where, 177, holderTop);
+             assertEquals(where, 216, actions.getHeight());
+-            assertEquals(where, 1656, expected);
+-            assertEquals(where, 2348, range);
+-            assertEquals(where, 920, sheetTop);
+-            assertEquals(where, 0.7052811f, progress, 0.0001f);
++            assertEquals(where, 1653, expected);
++            assertEquals(where, 2162, range);
++            assertEquals(where, 923, sheetTop);
++            assertEquals(where, 0.6785384f, progress, 0.0001f);
+             assertEquals(1f, BareTabSheetSnap.progressOf(BareTabSheetSnap.State.FULL, progress), 0f);
+             assertEquals(0f, BareTabSheetSnap.progressOf(BareTabSheetSnap.State.HIDDEN, progress), 0f);
+ 
+@@ -12846,6 +12853,69 @@ public class BareVerticalTabsDrawerUnitTest {
+         }
+     }
+ 
++    @Test
++    public void testMatchedCoverReachesBarTop() {
++        // Slot 168 px (five buttons and nav), bar top 336 px above the content bottom.
++        assertEquals(168, BareVerticalTabsDrawer.matchedCover(168, 336));
++        // Bar sitting right on the bottom: the cover is the bar's height.
++        assertEquals(168, BareVerticalTabsDrawer.matchedCover(80, 248));
++        // Nothing reserved, or a bar not above the slot: no cover.
++        assertEquals(0, BareVerticalTabsDrawer.matchedCover(0, 336));
++        assertEquals(0, BareVerticalTabsDrawer.matchedCover(200, 180));
++    }
++
++    @Test
++    public void testSheetWindowDrawsTheClosedFrameBeforeItGoes() {
++        BareVerticalTabsDrawer.setDeferCloseDismissForTesting(true);
++        try {
++            openParkedGrid(px(400), px(800));
++            Dialog glass = mDrawer.glassWindowForTesting();
++            assertNotNull(glass);
++            assertTrue(glass.isShowing());
++            mDrawer.close();
++            mDrawer.finishAnimationForTesting();
++            assertFalse(mDrawer.isOpen());
++            assertEquals(0f, mDrawer.progressForTesting(), 0f);
++            // Still up for the frame that draws progress 0.
++            assertTrue(glass.isShowing());
++            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
++                    .idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS);
++            assertFalse(glass.isShowing());
++        } finally {
++            BareVerticalTabsDrawer.setDeferCloseDismissForTesting(false);
++            closeParkedGrid();
++        }
++    }
++
++    @Test
++    public void testBarFaceFadesOverTheFirstTwelvePercent() {
++        assertEquals(1f, BareVerticalTabsDrawer.barFaceAlpha(0f), 0.0001f);
++        assertEquals(1f, BareVerticalTabsDrawer.barFaceAlpha(0.02f), 0.0001f);
++        assertEquals(0.5f, BareVerticalTabsDrawer.barFaceAlpha(0.07f), 0.0001f);
++        float end = BareVerticalTabsDrawer.BAR_FACE_END;
++        assertEquals(0f, BareVerticalTabsDrawer.barFaceAlpha(end), 0.0001f);
++        assertEquals(0f, BareVerticalTabsDrawer.barFaceAlpha(0.5f), 0.0001f);
++        float previous = 1f;
++        for (int i = 3; i <= 12; i++) {
++            float alpha = BareVerticalTabsDrawer.barFaceAlpha(i / 100f);
++            assertTrue("alpha falls at " + i, alpha < previous);
++            previous = alpha;
++        }
++        // On the card's top while the card is above the bar, held on the bar while it is below.
++        assertEquals(0, BareVerticalTabsDrawer.barFaceTop(40));
++        assertEquals(0, BareVerticalTabsDrawer.barFaceTop(0));
++        assertEquals(-18, BareVerticalTabsDrawer.barFaceTop(-18));
++    }
++
++    @Test
++    public void testMatchedFieldTopCentersOnBarField() {
++        // Field 120 px, bar 168 px, location bar centered at 84: top 24.
++        assertEquals(24, BareVerticalTabsDrawer.matchedFieldTop(84, 120, 168, 36));
++        // A center that would push the field out of the bar keeps the fallback.
++        assertEquals(36, BareVerticalTabsDrawer.matchedFieldTop(40, 120, 168, 36));
++        assertEquals(36, BareVerticalTabsDrawer.matchedFieldTop(150, 120, 168, 36));
++    }
++
+     /** Scale, band, and per-step change against {@link #bottomDimForTest}. */
+     private void assertPageScaleEase(
+             View page, float progress, float prevProgress, float prevScale) {
