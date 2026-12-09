@@ -1,0 +1,104 @@
+diff --git a/chrome/browser/ui/android/toolbar/BUILD.gn b/chrome/browser/ui/android/toolbar/BUILD.gn
+index 1688ebe755..a6ece88d9e 100644
+--- a/chrome/browser/ui/android/toolbar/BUILD.gn
++++ b/chrome/browser/ui/android/toolbar/BUILD.gn
+@@ -479,6 +479,7 @@ android_resources("java_resources") {
+ robolectric_library("junit") {
+   resources_package = "org.chromium.chrome.browser.toolbar"
+   sources = [
++    "java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ConstraintsCheckerTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/FormFieldFocusedSupplierTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/MiniOriginBarControllerTest.java",
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+index 95b1e24cd6..58a8974c3a 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -55,6 +55,9 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     /** Absent, and 0, both mean the bar hides. 1 shrinks it to a pill. */
+     private static final int SCROLL_PILL = 1;
+ 
++    /** Fraction of the scroll-off distance that does not change the bar's shape yet. */
++    static final float SHAPE_DEAD_BAND = 0.15f;
++
+     private static final int FAVICON_ID =
+             org.chromium.chrome.browser.omnibox.R.id.location_bar_site_favicon;
+     private static final int LOCK_ID =
+@@ -311,8 +314,19 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private float progress() {
+         int span = mSizer.getBottomControlsHeight() - mSizer.getBottomControlsMinHeight();
+         if (span <= 0) return 0f;
+-        float value = mSizer.getBottomControlOffset() / (float) span;
+-        if (value < 0f) return 0f;
++        return shapeProgress(mSizer.getBottomControlOffset() / (float) span);
++    }
++
++    /**
++     * Pill shape for how far the bottom controls are scrolled off, from 0 (shown) to 1 (hidden).
++     * The first {@link #SHAPE_DEAD_BAND} of the scroll leaves the bar exactly at rest. An
++     * overscroll bounce at the end of a page moves the controls by a few pixels, and without the
++     * band those pixels switched the address bar to its origin-only layout while it was still
++     * full width.
++     */
++    static float shapeProgress(float offsetFraction) {
++        float value = (offsetFraction - SHAPE_DEAD_BAND) / (1f - SHAPE_DEAD_BAND);
++        if (!(value > 0f)) return 0f;
+         if (value > 1f) return 1f;
+         return value;
+     }
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+new file mode 100644
+index 0000000000..9d6763d21c
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.toolbar;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++import org.junit.runner.RunWith;
++
++import org.chromium.base.test.BaseRobolectricTestRunner;
++
++/** Unit tests for {@link BareFloatingPillController}. */
++@RunWith(BaseRobolectricTestRunner.class)
++public class BareFloatingPillControllerTest {
++    private static final float EPS = 1e-4f;
++
++    @Test
++    public void testSmallScrollOffsetsLeaveTheBarAtRest() {
++        assertEquals(0f, BareFloatingPillController.shapeProgress(0f), EPS);
++        assertEquals(0f, BareFloatingPillController.shapeProgress(0.05f), EPS);
++        assertEquals(
++                0f,
++                BareFloatingPillController.shapeProgress(
++                        BareFloatingPillController.SHAPE_DEAD_BAND),
++                EPS);
++        assertEquals(0f, BareFloatingPillController.shapeProgress(-0.2f), EPS);
++        assertEquals(0f, BareFloatingPillController.shapeProgress(Float.NaN), EPS);
++    }
++
++    @Test
++    public void testShapeReachesThePillWhenTheControlsAreScrolledOff() {
++        assertEquals(1f, BareFloatingPillController.shapeProgress(1f), EPS);
++        assertEquals(1f, BareFloatingPillController.shapeProgress(1.3f), EPS);
++        float band = BareFloatingPillController.SHAPE_DEAD_BAND;
++        assertEquals(0.5f, BareFloatingPillController.shapeProgress(band + (1f - band) / 2f), EPS);
++    }
++
++    @Test
++    public void testShapeNeverMovesBackWhileTheControlsScrollFurther() {
++        float last = 0f;
++        for (int i = 0; i <= 100; i++) {
++            float shape = BareFloatingPillController.shapeProgress(i / 100f);
++            assertTrue("step " + i, shape >= last);
++            last = shape;
++        }
++    }
++}
