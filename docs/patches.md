@@ -1,6 +1,6 @@
 # The patch series
 
-The series in [`patches/`](../patches) is 390 files, `0000001.patch` to `0000465.patch`, numbered
+The series in [`patches/`](../patches) is 391 files, `0000001.patch` to `0000466.patch`, numbered
 in the order they apply. The files carry no descriptions.
 
 `0000210.patch` is not in the series. That number belongs to the Google Play build, which compiles

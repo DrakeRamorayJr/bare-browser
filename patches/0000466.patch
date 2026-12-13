@@ -1,0 +1,664 @@
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+index 3babf5d6e2..03d7796181 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+@@ -2235,6 +2235,7 @@ public class ToolbarManager
+                         mProgressBarContainer,
+                         this::isUrlBarFocused,
+                         this::expandBottomControlsForPill);
++        mBareFloatingPillController.setActiveTabSupplier(mActivityTabProvider.asObservable());
+     }
+ 
+     private void expandBottomControlsForPill() {
+diff --git a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java
+index 9d8ce36e5d..69f9872c0d 100644
+--- a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java
++++ b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java
+@@ -192,6 +192,25 @@ public class LocationBarLayout extends ConstraintLayout {
+         requestLayout();
+     }
+ 
++    /**
++     * Whether a measure pass must write the url width. The collapsed width has to apply even
++     * when centering and the toolbar UI refactor are both off, and the following pass must run
++     * once more so a width of 0 restores the normal constraints.
++     */
++    @VisibleForTesting
++    public static boolean shouldApplyCollapsedUrlWidth(
++            boolean refactorEnabled,
++            boolean wasCentering,
++            boolean centeringApplied,
++            int collapsedUrlWidthPx,
++            boolean collapsedWidthLive) {
++        return refactorEnabled
++                || wasCentering
++                || centeringApplied
++                || collapsedUrlWidthPx > 0
++                || collapsedWidthLive;
++    }
++
+     @Override
+     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+         super.onSizeChanged(w, h, oldw, oldh);
+diff --git a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
+index 2a5a926669..54edb39f93 100644
+--- a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
++++ b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
+@@ -42,6 +42,9 @@ class LocationBarPhone extends LocationBarLayout {
+ 
+     private @FuseboxState int mFuseboxState = FuseboxState.DISABLED;
+ 
++    /** True after a measure that applied a collapsed url width, so 0 can restore it. */
++    private boolean mCollapsedUrlWidthLive;
++
+     /** Constructor used to inflate from XML. */
+     public LocationBarPhone(Context context, AttributeSet attrs) {
+         super(context, attrs);
+@@ -147,9 +150,15 @@ class LocationBarPhone extends LocationBarLayout {
+                 setCenteringUrlAndStatusConstraints(mIsCenteringApplied);
+             }
+ 
+-            if (isToolbarUiRefactorEnabled() || wasCentering || mIsCenteringApplied) {
++            if (shouldApplyCollapsedUrlWidth(
++                    isToolbarUiRefactorEnabled(),
++                    wasCentering,
++                    mIsCenteringApplied,
++                    mCollapsedUrlWidthPx,
++                    mCollapsedUrlWidthLive)) {
+                 updateUrlBarWidth(widthMeasureSpec, heightMeasureSpec);
+             }
++            mCollapsedUrlWidthLive = mCollapsedUrlWidthPx > 0;
+ 
+             super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+         }
+diff --git a/chrome/browser/ui/android/toolbar/BUILD.gn b/chrome/browser/ui/android/toolbar/BUILD.gn
+index a6ece88d9e..76571554e5 100644
+--- a/chrome/browser/ui/android/toolbar/BUILD.gn
++++ b/chrome/browser/ui/android/toolbar/BUILD.gn
+@@ -480,6 +480,7 @@ robolectric_library("junit") {
+   resources_package = "org.chromium.chrome.browser.toolbar"
+   sources = [
+     "java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java",
++    "java/src/org/chromium/chrome/browser/omnibox/ToolbarPhoneCollapsedUrlWidthTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ConstraintsCheckerTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/FormFieldFocusedSupplierTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/MiniOriginBarControllerTest.java",
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/omnibox/ToolbarPhoneCollapsedUrlWidthTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/omnibox/ToolbarPhoneCollapsedUrlWidthTest.java
+new file mode 100644
+index 0000000000..52b3c95e77
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/omnibox/ToolbarPhoneCollapsedUrlWidthTest.java
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.omnibox;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotEquals;
++import static org.junit.Assert.assertTrue;
++
++import android.app.Activity;
++import android.view.View.MeasureSpec;
++import android.widget.TextView;
++
++import androidx.constraintlayout.widget.ConstraintLayout;
++
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.robolectric.Robolectric;
++
++import org.chromium.base.test.BaseRobolectricTestRunner;
++import org.chromium.chrome.R;
++
++/**
++ * The collapsed url width is applied from a narrow measure spec. The class lives in this package
++ * so it can construct {@link LocationBarPhone}.
++ */
++@RunWith(BaseRobolectricTestRunner.class)
++public class ToolbarPhoneCollapsedUrlWidthTest {
++    private static final int NARROW_PX = 100;
++    private static final int WIDE_PX = 300;
++    private static final int HEIGHT_PX = 80;
++
++    private LocationBarPhone mBar;
++    private TextView mUrl;
++
++    @Before
++    public void setUp() {
++        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
++        activity.setTheme(R.style.Theme_BrowserUI_DayNight);
++        mBar = new LocationBarPhone(activity, null);
++        mUrl = mBar.findViewById(R.id.url_bar);
++        mUrl.setText("noai.duckduckgo.com");
++        layoutAt(NARROW_PX);
++    }
++
++    @Test
++    public void testCollapsedUrlMeasuresWiderThanTheNarrowField() {
++        mBar.setCollapsedUrlWidthPx(WIDE_PX);
++        layoutAt(NARROW_PX);
++        assertEquals(WIDE_PX, mUrl.getMeasuredWidth());
++        assertEquals(WIDE_PX, mUrl.getWidth());
++
++        mBar.setCollapsedUrlWidthPx(0);
++        layoutAt(NARROW_PX);
++        assertNotEquals(WIDE_PX, mUrl.getLayoutParams().width);
++        assertEquals(ConstraintLayout.LayoutParams.MATCH_CONSTRAINT, mUrl.getLayoutParams().width);
++        assertTrue(mUrl.getMeasuredWidth() <= NARROW_PX);
++    }
++
++    private void layoutAt(int widthPx) {
++        for (int pass = 0; pass < 2; pass++) {
++            mBar.forceLayout();
++            mBar.measure(
++                    MeasureSpec.makeMeasureSpec(widthPx, MeasureSpec.EXACTLY),
++                    MeasureSpec.makeMeasureSpec(HEIGHT_PX, MeasureSpec.AT_MOST));
++            mBar.layout(0, 0, mBar.getMeasuredWidth(), mBar.getMeasuredHeight());
++        }
++    }
++}
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+index 8a60fbe0d7..b2288f4ca9 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -15,6 +15,7 @@ import android.graphics.Outline;
+ import android.graphics.Paint;
+ import android.graphics.PixelFormat;
+ import android.graphics.drawable.Drawable;
++import android.os.SystemClock;
+ import android.text.TextUtils.TruncateAt;
+ import android.view.View;
+ import android.view.ViewGroup;
+@@ -29,6 +30,7 @@ import org.chromium.base.Callback;
+ import org.chromium.base.ContextUtils;
+ import org.chromium.base.supplier.MonotonicObservableSupplier;
+ import org.chromium.base.supplier.NonNullObservableSupplier;
++import org.chromium.base.supplier.NullableObservableSupplier;
+ import org.chromium.base.supplier.SettableNonNullObservableSupplier;
+ import org.chromium.build.annotations.NullMarked;
+ import org.chromium.build.annotations.Nullable;
+@@ -42,10 +44,16 @@ import org.chromium.chrome.browser.omnibox.LocationBarLayout;
+ import org.chromium.chrome.browser.omnibox.UrlBarData;
+ import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
+ import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
++import org.chromium.chrome.browser.tab.Tab;
++import org.chromium.chrome.browser.tab.TabObserver;
+ import org.chromium.chrome.browser.toolbar.bottom.BottomControlsCoordinator;
+ import org.chromium.chrome.browser.toolbar.settings.AddressBarPreference;
+ import org.chromium.chrome.browser.toolbar.top.ToolbarControlContainer;
+ import org.chromium.chrome.browser.toolbar.top.ToolbarPhone;
++import org.chromium.content_public.browser.GestureListenerManager;
++import org.chromium.content_public.browser.GestureStateListener;
++import org.chromium.content_public.browser.RenderCoordinates;
++import org.chromium.content_public.browser.WebContents;
+ import org.chromium.ui.KeyboardVisibilityDelegate;
+ import org.chromium.ui.KeyboardVisibilityDelegate.KeyboardVisibilityListener;
+ 
+@@ -68,6 +76,15 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     /** Fraction of the scroll-off distance that does not change the bar's shape yet. */
+     static final float SHAPE_DEAD_BAND = 0.15f;
+ 
++    /** The page must move up this far from the bottom before the collapsed bar opens. */
++    static final float BOTTOM_RELEASE_DP = 24f;
++
++    /** A scroll that started collapsed opens the bar once the controls are this far shown. */
++    static final float BOTTOM_SHOW_BAND = 0.60f;
++
++    /** Ease the shape back to rest after the bottom hold releases. */
++    static final int BOTTOM_EASE_MS = 180;
++
+     /** Elevation added while the bar is collapsed, in dp. Matches the edit row. */
+     static final float RELIEF_ELEVATION_DP = 2f;
+ 
+@@ -194,6 +211,18 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private boolean mSlotsSaved;
+     private boolean mUrlRefitPosted;
+     private boolean mHoldCollapsed;
++    private boolean mBottomReleased;
++    private long mBottomEaseStartMs = -1L;
++    private boolean mBottomEasePosted;
++    private boolean mScrollSampled;
++    private int mScrollOffsetY;
++    private int mMaxScrollY;
++    private boolean mActiveUserScroll;
++    private boolean mGestureBeganCollapsed;
++    private @Nullable NullableObservableSupplier<Tab> mTabSupplier;
++    private @Nullable Tab mObservedTab;
++    private @Nullable WebContents mObservedContents;
++    private @Nullable GestureListenerManager mGestureManager;
+     private final EdgeFade mToolbarEdge = new EdgeFade();
+     private final EdgeFade mBottomEdge = new EdgeFade();
+     private int mReliefInk;
+@@ -272,6 +301,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     public void destroy() {
+         if (mDestroyed) return;
+         mDestroyed = true;
++        unbindActiveTab();
+         mSuppressToolbarSceneLayer.removeObserver(mSceneSuppressionObserver);
+         holdToolbarCapture(false);
+         mSizer.removeObserver(this);
+@@ -367,10 +397,36 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         int span = parkTravel();
+         if (span <= 0) {
+             mHoldCollapsed = false;
++            mBottomReleased = false;
++            mBottomEaseStartMs = -1L;
+             return 0f;
+         }
++        sampleScroll();
+         float fraction = mSizer.getBottomControlOffset() / (float) span;
+-        float shaped = heldShapeProgress(fraction, mHoldCollapsed);
++        if (!mHoldCollapsed) {
++            mBottomReleased = false;
++            mBottomEaseStartMs = -1L;
++        }
++        int releasePx = bottomReleasePx();
++        int up = upFromBottomPx();
++        boolean atBottom = mScrollSampled && up < releasePx;
++        boolean pageLeft = mScrollSampled && up >= releasePx;
++        boolean reveal =
++                bottomRevealReleases(mActiveUserScroll && mGestureBeganCollapsed, fraction);
++        if (mHoldCollapsed && (reveal || pageLeft)) mBottomReleased = true;
++        // Back at the hidden end, with no finger down, arm the hold for the next visit.
++        if (atBottom && fraction >= 1f && !mActiveUserScroll) mBottomReleased = false;
++        int easeMs = 0;
++        if (mBottomReleased && mHoldCollapsed) {
++            if (mBottomEaseStartMs < 0L) mBottomEaseStartMs = SystemClock.uptimeMillis();
++            long elapsed = SystemClock.uptimeMillis() - mBottomEaseStartMs;
++            easeMs = (int) Math.min(Integer.MAX_VALUE, elapsed);
++            if (easeMs < BOTTOM_EASE_MS) scheduleBottomEase();
++        } else {
++            mBottomEaseStartMs = -1L;
++        }
++        float shaped =
++                bottomHoldShape(fraction, mHoldCollapsed, true, atBottom, mBottomReleased, easeMs);
+         mHoldCollapsed = nextCollapseHold(mHoldCollapsed, shaped);
+         return shaped;
+     }
+@@ -583,6 +639,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+      * the clip that should win.
+      */
+     private void setOriginClipping(View location, boolean open) {
++        syncFieldClip(open);
+         if (mOriginClipOpen == open) return;
+         mOriginClipOpen = open;
+         View view = location;
+@@ -810,6 +867,9 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         mApplied = false;
+         mProgress = 0f;
+         mHoldCollapsed = false;
++        mBottomReleased = false;
++        mBottomEaseStartMs = -1L;
++        mGestureBeganCollapsed = false;
+         mToolbar.setClipToOutline(false);
+         syncFieldBackground(false);
+         applyRelief(
+@@ -1137,6 +1197,45 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         return wasCollapsed;
+     }
+ 
++    /** 0 hidden, 1 shown. The offset fraction runs the other way. */
++    static float shownFromOffset(float offsetFraction) {
++        if (!(offsetFraction > 0f)) return 1f;
++        if (offsetFraction >= 1f) return 0f;
++        return 1f - offsetFraction;
++    }
++
++    /**
++     * A finger scroll that began with the bar collapsed, once the controls are past
++     * {@link #BOTTOM_SHOW_BAND}. A snap or a stretch release is not this scroll.
++     */
++    static boolean bottomRevealReleases(boolean gestureFromCollapsed, float offsetFraction) {
++        return gestureFromCollapsed && shownFromOffset(offsetFraction) > BOTTOM_SHOW_BAND;
++    }
++
++    /**
++     * Collapsed shape at the bottom of the page. A show that does not move the page stays at 1.
++     * {@code release} eases toward the resting shape over {@link #BOTTOM_EASE_MS}.
++     */
++    static float bottomHoldShape(
++            float offsetFraction,
++            boolean wasCollapsed,
++            boolean applyCollapse,
++            boolean atPageBottom,
++            boolean release,
++            int easeMs) {
++        if (!applyCollapse) return heldShapeProgress(offsetFraction, false);
++        float resting = heldShapeProgress(offsetFraction, wasCollapsed);
++        if (!wasCollapsed) return resting;
++        if (release) {
++            if (easeMs <= 0) return 1f;
++            if (easeMs >= BOTTOM_EASE_MS) return resting;
++            float t = easeMs / (float) BOTTOM_EASE_MS;
++            return 1f + (resting - 1f) * t;
++        }
++        if (atPageBottom) return 1f;
++        return resting;
++    }
++
+     static void applyRelief(
+             View toolbar,
+             @Nullable ViewGroup parent,
+@@ -1277,6 +1376,178 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         }
+     }
+ 
++    /** Watches the active tab so a bottom hold can see the page scroll offset. */
++    public void setActiveTabSupplier(@Nullable NullableObservableSupplier<Tab> tabs) {
++        if (mTabSupplier == tabs) return;
++        if (mTabSupplier != null) mTabSupplier.removeObserver(mTabCallback);
++        mTabSupplier = tabs;
++        if (tabs == null) {
++            onActiveTab(null);
++            return;
++        }
++        tabs.addSyncObserver(mTabCallback);
++        onActiveTab(tabs.get());
++    }
++
++    private final Callback<@Nullable Tab> mTabCallback = this::onActiveTab;
++
++    private final TabObserver mTabObserver =
++            new TabObserver() {
++                @Override
++                public void onContentChanged(Tab tab) {
++                    bindContents(tab);
++                }
++
++                @Override
++                public void onDestroyed(Tab tab) {
++                    if (tab == mObservedTab) onActiveTab(null);
++                }
++            };
++
++    private final GestureStateListener mScrollListener =
++            new GestureStateListener() {
++                @Override
++                public void onScrollStarted(
++                        int scrollOffsetY, int scrollExtentY, boolean isDirectionUp) {
++                    beginUserScroll();
++                    noteOffset(scrollOffsetY);
++                }
++
++                @Override
++                public void onScrollEnded(int scrollOffsetY, int scrollExtentY) {
++                    mActiveUserScroll = false;
++                    noteOffset(scrollOffsetY);
++                }
++
++                @Override
++                public void onFlingStartGesture(
++                        int scrollOffsetY, int scrollExtentY, boolean isDirectionUp) {
++                    beginUserScroll();
++                    noteOffset(scrollOffsetY);
++                }
++
++                @Override
++                public void onFlingEndGesture(int scrollOffsetY, int scrollExtentY) {
++                    mActiveUserScroll = false;
++                    noteOffset(scrollOffsetY);
++                }
++
++                @Override
++                public void onScrollUpdateGestureConsumed() {
++                    sampleScroll();
++                    if (!mDestroyed && mApplied) refresh();
++                }
++
++                @Override
++                public void onScrollOffsetOrExtentChanged(int scrollOffsetY, int scrollExtentY) {
++                    noteOffset(scrollOffsetY);
++                }
++            };
++
++    private final Runnable mRunBottomEase =
++            () -> {
++                mBottomEasePosted = false;
++                if (!mDestroyed && mApplied) refresh();
++            };
++
++    private void beginUserScroll() {
++        mActiveUserScroll = true;
++        int span = parkTravel();
++        float fraction = span > 0 ? mSizer.getBottomControlOffset() / (float) span : 0f;
++        mGestureBeganCollapsed = mHoldCollapsed && !bottomRevealReleases(true, fraction);
++    }
++
++    private void noteOffset(int scrollOffsetY) {
++        mScrollOffsetY = scrollOffsetY;
++        mScrollSampled = true;
++        sampleMaxScroll();
++        if (!mDestroyed && mApplied) refresh();
++    }
++
++    private void sampleScroll() {
++        WebContents contents = mObservedContents;
++        if (contents == null || contents.isDestroyed()) return;
++        RenderCoordinates coords = RenderCoordinates.fromWebContents(contents);
++        mScrollOffsetY = coords.getScrollYPixInt();
++        mMaxScrollY = coords.getMaxVerticalScrollPixInt();
++        mScrollSampled = true;
++    }
++
++    private void sampleMaxScroll() {
++        WebContents contents = mObservedContents;
++        if (contents == null || contents.isDestroyed()) return;
++        mMaxScrollY = RenderCoordinates.fromWebContents(contents).getMaxVerticalScrollPixInt();
++    }
++
++    private int upFromBottomPx() {
++        if (!mScrollSampled) return 0;
++        int max = Math.max(0, mMaxScrollY);
++        return Math.max(0, max - mScrollOffsetY);
++    }
++
++    private int bottomReleasePx() {
++        float density = mToolbar.getResources().getDisplayMetrics().density;
++        if (!(density > 0f)) density = 1f;
++        return Math.max(1, Math.round(BOTTOM_RELEASE_DP * density));
++    }
++
++    private void scheduleBottomEase() {
++        if (mBottomEasePosted || mDestroyed) return;
++        mBottomEasePosted = true;
++        if (mToolbar.isAttachedToWindow()) mToolbar.postOnAnimation(mRunBottomEase);
++        else mToolbar.post(mRunBottomEase);
++    }
++
++    private void syncFieldClip(boolean open) {
++        if (mToolbar instanceof ToolbarPhone phone) {
++            phone.setCollapsedBarOpensLocationBarClip(open);
++        }
++    }
++
++    private void onActiveTab(@Nullable Tab tab) {
++        if (mObservedTab == tab) {
++            bindContents(tab);
++            return;
++        }
++        if (mObservedTab != null) mObservedTab.removeObserver(mTabObserver);
++        unbindContents();
++        mObservedTab = tab;
++        mScrollSampled = false;
++        mActiveUserScroll = false;
++        if (tab == null) return;
++        tab.addObserver(mTabObserver);
++        bindContents(tab);
++    }
++
++    private void bindContents(@Nullable Tab tab) {
++        unbindContents();
++        if (tab == null || tab.isDestroyed()) return;
++        WebContents contents = tab.getWebContents();
++        if (contents == null || contents.isDestroyed()) return;
++        GestureListenerManager manager = GestureListenerManager.fromWebContents(contents);
++        if (manager == null) return;
++        mObservedContents = contents;
++        mGestureManager = manager;
++        manager.addListener(mScrollListener);
++        sampleScroll();
++    }
++
++    private void unbindContents() {
++        if (mGestureManager != null) mGestureManager.removeListener(mScrollListener);
++        mGestureManager = null;
++        mObservedContents = null;
++        mScrollSampled = false;
++        mActiveUserScroll = false;
++    }
++
++    private void unbindActiveTab() {
++        if (mTabSupplier != null) mTabSupplier.removeObserver(mTabCallback);
++        mTabSupplier = null;
++        if (mObservedTab != null) mObservedTab.removeObserver(mTabObserver);
++        mObservedTab = null;
++        unbindContents();
++    }
++
+     /** One-pixel stroke of the collapsed outline. Absent from the toolbar at rest. */
+     private final class Hairline extends Drawable {
+         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+index cde3bfba4a..cec23b8768 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+@@ -22,6 +22,8 @@ import org.robolectric.Robolectric;
+ 
+ import org.chromium.base.test.BaseRobolectricTestRunner;
+ import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
++import org.chromium.chrome.browser.omnibox.LocationBarLayout;
++import org.chromium.chrome.browser.toolbar.top.ToolbarPhone;
+ 
+ import org.chromium.chrome.browser.toolbar.BareFloatingPillController.EdgeFade;
+ import org.chromium.chrome.browser.toolbar.BareFloatingPillController.Relief;
+@@ -293,6 +295,62 @@ public class BareFloatingPillControllerTest {
+         assertFalse(fade.saved);
+     }
+ 
++    @Test
++    public void testToolbarPhoneDropsTheFieldClipWhileCollapsed() {
++        assertFalse(ToolbarPhone.locationBarFieldClipApplies(true));
++        assertTrue(ToolbarPhone.locationBarFieldClipApplies(false));
++    }
++
++    @Test
++    public void testCollapsedUrlWidthAppliesWithoutCentering() {
++        assertFalse(
++                LocationBarLayout.shouldApplyCollapsedUrlWidth(false, false, false, 0, false));
++        assertTrue(LocationBarLayout.shouldApplyCollapsedUrlWidth(false, false, false, 300, false));
++        assertTrue(LocationBarLayout.shouldApplyCollapsedUrlWidth(false, false, false, 0, true));
++        assertTrue(LocationBarLayout.shouldApplyCollapsedUrlWidth(true, false, false, 0, false));
++    }
++
++    @Test
++    public void testBottomHoldKeepsTheCollapsedShapeUntilThePageMovesUp() {
++        // Collapsed at the bottom. Controls may show fully. The page has not left.
++        assertEquals(1f, hold(0f, true, false, 0), EPS);
++        assertEquals(1f, hold(0.4f, true, false, 0), EPS);
++        assertEquals(1f, hold(1f, true, false, 0), EPS);
++        assertFalse(BareFloatingPillController.bottomRevealReleases(false, 0f));
++        assertFalse(BareFloatingPillController.bottomRevealReleases(true, 0.5f));
++        assertTrue(BareFloatingPillController.bottomRevealReleases(true, 0.3f));
++
++        // The page moved up. The shape eases toward rest instead of jumping.
++        int ease = BareFloatingPillController.BOTTOM_EASE_MS;
++        assertEquals(1f, hold(0f, false, true, 0), EPS);
++        assertEquals(0.5f, hold(0f, false, true, ease / 2), EPS);
++        assertEquals(0f, hold(0f, false, true, ease), EPS);
++
++        // Not at the bottom: the same inputs as the end-of-page band.
++        assertEquals(
++                BareFloatingPillController.heldShapeProgress(0.95f, true),
++                hold(0.95f, false, false, 0),
++                EPS);
++        assertEquals(0f, hold(0f, false, false, 0), EPS);
++
++        // Top position: the bottom hold is not applied.
++        assertFalse(BareFloatingPillController.collapseApplies(true, ControlsPosition.TOP));
++        assertEquals(0f, holdTop(0f), EPS);
++        assertEquals(1f, holdTop(1f), EPS);
++    }
++
++    private static float hold(
++            float offset, boolean atBottom, boolean release, int easeMs) {
++        return BareFloatingPillController.bottomHoldShape(
++                offset, /* wasCollapsed= */ true, /* applyCollapse= */ true, atBottom, release,
++                easeMs);
++    }
++
++    private static float holdTop(float offset) {
++        return BareFloatingPillController.bottomHoldShape(
++                offset, true, /* applyCollapse= */ false, true, false, 0);
++    }
++
+     private static void measure(FrameLayout parent, int width, int height) {
+         int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
+         int heightSpec = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY);
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+index d71448ce9e..a1a75980a3 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+@@ -233,6 +233,9 @@ public class ToolbarPhone extends ToolbarLayout
+     /** The collapsed bar draws its own edge. The field background stays off then. */
+     private boolean mCollapsedBarHidesFieldBackground;
+ 
++    /** The collapsed bar translates the domain. The toolbar outline is the clip. */
++    private boolean mCollapsedBarOpensLocationBarClip;
++
+     /** The boundaries of the omnibox, without the NTP-specific offset applied. */
+     protected final Rect mLocationBarBackgroundBounds = new Rect();
+ 
+@@ -2187,7 +2190,10 @@ public class ToolbarPhone extends ToolbarLayout
+         boolean clipped = false;
+         if (shouldDrawLocationBar()
+                 && !ChromeFeatureList.sToolbarPhoneAnimationRefactor.isEnabled()) {
+-            canvas.save();
++            // The collapsed bar translates the domain past the resting field. The toolbar
++            // outline is the clip then. At rest this still saves and clips as before.
++            boolean clipField = locationBarFieldClipApplies(mCollapsedBarOpensLocationBarClip);
++            if (clipField) canvas.save();
+             // If the animation refactor is enabled, the background will instead be drawn by an
+             // Android view hosting the background drawable.
+             if (shouldDrawLocationBarBackground()) {
+@@ -2200,6 +2206,7 @@ public class ToolbarPhone extends ToolbarLayout
+                 mLocationBarBackground.draw(canvas);
+             }
+ 
++            if (clipField) {
+             float locationBarClipLeft =
+                     mLocationBarBackgroundBounds.left + mLocationBarBackgroundNtpOffset.left;
+             float locationBarClipRight =
+@@ -2272,6 +2279,7 @@ public class ToolbarPhone extends ToolbarLayout
+                     locationBarClipRight,
+                     locationBarClipBottom);
+             clipped = true;
++            }
+         }
+ 
+         // TODO(crbug.com/40151029): Hide this View interaction if possible.
+@@ -2304,6 +2312,22 @@ public class ToolbarPhone extends ToolbarLayout
+         invalidate();
+     }
+ 
++    /**
++     * The resting field clip. Off while the collapsed bar is open, so the toolbar outline clips
++     * the domain. The inverse clip of the other toolbar children is a separate path.
++     */
++    @VisibleForTesting
++    public static boolean locationBarFieldClipApplies(boolean collapsedBarOpensClip) {
++        return !collapsedBarOpensClip;
++    }
++
++    /** Drops the resting field clip while the collapsed bar is showing. */
++    public void setCollapsedBarOpensLocationBarClip(boolean open) {
++        if (mCollapsedBarOpensLocationBarClip == open) return;
++        mCollapsedBarOpensLocationBarClip = open;
++        invalidate();
++    }
++
+     @Override
+     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+         mBackgroundOverlayBounds.set(0, 0, w, h);
