@@ -1,0 +1,526 @@
+diff --git a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java
+index de686b0486..9d8ce36e5d 100644
+--- a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java
++++ b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarLayout.java
+@@ -84,6 +84,9 @@ public class LocationBarLayout extends ConstraintLayout {
+     protected @Nullable SearchEngineService mSearchEngineService;
+     protected boolean mUrlBarLaidOutAtFocusedWidth;
+     protected boolean mIsCenteringApplied;
++
++    /** Exact url width while the floating bar is collapsed. 0 keeps the normal layout. */
++    int mCollapsedUrlWidthPx;
+     private int mUrlActionContainerEndMargin;
+ 
+     private boolean mHidingActionContainerForNarrowWindow;
+@@ -179,6 +182,16 @@ public class LocationBarLayout extends ConstraintLayout {
+      */
+     protected void updateCenteringUrlAndStatusState() {}
+ 
++    /**
++     * While {@code widthPx} is positive, lay the url field out at that exact width. Pass 0 to
++     * restore the normal layout. {@code LocationBarPhone} reads this from {@code onMeasure}.
++     */
++    public void setCollapsedUrlWidthPx(int widthPx) {
++        if (mCollapsedUrlWidthPx == widthPx) return;
++        mCollapsedUrlWidthPx = widthPx;
++        requestLayout();
++    }
++
+     @Override
+     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+         super.onSizeChanged(w, h, oldw, oldh);
+diff --git a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
+index 63dfefec6e..2a5a926669 100644
+--- a/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
++++ b/chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/LocationBarPhone.java
+@@ -271,6 +271,19 @@ class LocationBarPhone extends LocationBarLayout {
+     }
+ 
+     private void updateUrlBarWidth(int widthMeasureSpec, int heightMeasureSpec) {
++        // The floating bar sets an exact width. The constraints below would put the field back
++        // into the narrow slot between the toolbar buttons.
++        if (mCollapsedUrlWidthPx > 0) {
++            ConstraintLayout.LayoutParams collapsedParams =
++                    (ConstraintLayout.LayoutParams) mUrlBar.getLayoutParams();
++            if (collapsedParams.width != mCollapsedUrlWidthPx
++                    || collapsedParams.matchConstraintMinWidth != 0) {
++                collapsedParams.width = mCollapsedUrlWidthPx;
++                collapsedParams.matchConstraintMinWidth = 0;
++                mUrlBar.setLayoutParams(collapsedParams);
++            }
++            return;
++        }
+         int totalWidth = MeasureSpec.getSize(widthMeasureSpec);
+         ConstraintLayout.LayoutParams urlBarLayoutParams =
+                 (ConstraintLayout.LayoutParams) mUrlBar.getLayoutParams();
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+index e6374217fb..8a60fbe0d7 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -38,6 +38,7 @@ import org.chromium.chrome.browser.browser_controls.BrowserControlsSizer;
+ import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
+ import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
+ import org.chromium.chrome.browser.omnibox.LocationBar;
++import org.chromium.chrome.browser.omnibox.LocationBarLayout;
+ import org.chromium.chrome.browser.omnibox.UrlBarData;
+ import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
+ import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+@@ -192,6 +193,9 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private final boolean[] mSlotKnown = new boolean[ACTION_SLOT_IDS.length];
+     private boolean mSlotsSaved;
+     private boolean mUrlRefitPosted;
++    private boolean mHoldCollapsed;
++    private final EdgeFade mToolbarEdge = new EdgeFade();
++    private final EdgeFade mBottomEdge = new EdgeFade();
+     private int mReliefInk;
+     private boolean mReliefInkReady;
+ 
+@@ -336,8 +340,11 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+                 != SCROLL_PILL) {
+             return false;
+         }
+-        if (AddressBarPreference.isToolbarConfiguredToShowOnTop()) return false;
+-        if (mSizer.getControlsPosition() != ControlsPosition.BOTTOM) return false;
++        if (!collapseApplies(
++                AddressBarPreference.isToolbarConfiguredToShowOnTop(),
++                mSizer.getControlsPosition())) {
++            return false;
++        }
+         if (ChromeSharedPreferences.getInstance()
+                 .readBoolean(ChromePreferenceKeys.BARE_TOOLBAR_ALWAYS_VISIBLE, false)) {
+             return false;
+@@ -358,8 +365,14 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+ 
+     private float progress() {
+         int span = parkTravel();
+-        if (span <= 0) return 0f;
+-        return shapeProgress(mSizer.getBottomControlOffset() / (float) span);
++        if (span <= 0) {
++            mHoldCollapsed = false;
++            return 0f;
++        }
++        float fraction = mSizer.getBottomControlOffset() / (float) span;
++        float shaped = heldShapeProgress(fraction, mHoldCollapsed);
++        mHoldCollapsed = nextCollapseHold(mHoldCollapsed, shaped);
++        return shaped;
+     }
+ 
+     /**
+@@ -389,6 +402,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+ 
+     private void apply(float progress) {
+         mProgress = progress;
++        fadeEdges(progress);
+         int toolbarWidth = mToolbar.getWidth();
+         int toolbarHeight = mToolbar.getHeight();
+         if (toolbarWidth <= 0 || toolbarHeight <= 0) {
+@@ -526,15 +540,21 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         syncActionSlots(location, progress);
+         if (progress <= 0f || url == null || url.getWidth() == 0) {
+             if (url != null) {
+-                fitUrl(url, 0f, 0, mUrlFit);
++                fitUrl(url, 0f, 0, 0, mUrlFit);
+                 if (url.getTranslationX() != 0f) url.setTranslationX(0f);
+             }
++            setCollapsedUrlWidth(location, 0);
+             setOriginClipping(location, false);
+             return;
+         }
+         int textWidth = measureOrigin(location);
+         if (textWidth < 1) textWidth = url.getWidth();
+-        boolean refit = fitUrl(url, progress, textWidth, mUrlFit);
++        int pad = url.getPaddingStart() + url.getPaddingEnd();
++        // TextView draws inside its own width. Minimum width loses to an EXACTLY parent spec,
++        // so the field is given a real layout width while collapsed, capped at the bar.
++        int layoutWidth = collapsedUrlLayoutWidth(textWidth, pad, clipWidth);
++        setCollapsedUrlWidth(location, layoutWidth);
++        boolean refit = fitUrl(url, progress, textWidth, clipWidth, mUrlFit);
+         float textLeft = clipLeft + (clipWidth - textWidth) / 2f;
+         float textStart = layoutX(url) + url.getCompoundPaddingStart() - url.getScrollX();
+         float dxUrl = (textLeft - textStart) * progress;
+@@ -789,6 +809,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private void resetVisuals(boolean yieldLocationBar) {
+         mApplied = false;
+         mProgress = 0f;
++        mHoldCollapsed = false;
+         mToolbar.setClipToOutline(false);
+         syncFieldBackground(false);
+         applyRelief(
+@@ -803,6 +824,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         placeProgressLine(0, 0, 0, 0, 0f);
+         setLiveView(false);
+         placeOrigin(0f, 0, 0);
++        fadeEdges(0f);
+         if (!yieldLocationBar) {
+             if (mStacker.isLayerVisible(LayerType.BOTTOM_TOOLBAR)) {
+                 mControlContainer.getView().setTranslationY(restTranslation());
+@@ -939,18 +961,31 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     }
+ 
+     /**
+-     * Gives the domain the measured width and turns ellipsize off while collapsed. Restores the
+-     * field at rest.
++     * Lays the domain out wide enough to draw while collapsed, and restores the field at rest.
++     * Ellipsize stays off unless the domain is wider than {@code maxViewWidthPx}.
+      *
+-     * @return true when the field's layout changed and a second pass should run.
++     * @param maxViewWidthPx collapsed bar width, or 0 when there is no cap
++     * @return true when the field's layout changed and a second pass should run
+      */
+-    static boolean fitUrl(TextView url, float progress, int textWidthPx, UrlFit fit) {
++    static boolean fitUrl(
++            TextView url, float progress, int textWidthPx, int maxViewWidthPx, UrlFit fit) {
+         if (!hideLocationActions(progress)) {
+-            if (!fit.saved) return false;
+-            url.setEllipsize(fit.ellipsize);
+-            url.setMinimumWidth(fit.minWidth);
+-            url.setScrollX(fit.scrollX);
+-            fit.saved = false;
++            if (!fit.saved && !fit.widthSaved) return false;
++            if (fit.saved) {
++                url.setEllipsize(fit.ellipsize);
++                url.setMinimumWidth(fit.minWidth);
++                url.setScrollX(fit.scrollX);
++                fit.saved = false;
++            }
++            if (url.getTranslationX() != 0f) url.setTranslationX(0f);
++            if (fit.widthSaved) {
++                ViewGroup.LayoutParams lp = url.getLayoutParams();
++                if (lp != null && lp.width != fit.width) {
++                    lp.width = fit.width;
++                    url.setLayoutParams(lp);
++                }
++                fit.widthSaved = false;
++            }
+             return true;
+         }
+         boolean changed = false;
+@@ -961,23 +996,59 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+             fit.saved = true;
+             changed = true;
+         }
+-        if (url.getEllipsize() != null) {
+-            url.setEllipsize(null);
++        int pad = url.getPaddingStart() + url.getPaddingEnd();
++        TruncateAt ellipsize = collapsedEllipsize(textWidthPx, pad, maxViewWidthPx);
++        if (url.getEllipsize() != ellipsize) {
++            url.setEllipsize(ellipsize);
+             changed = true;
+         }
+         if (url.getScrollX() != 0) {
+             url.setScrollX(0);
+             changed = true;
+         }
+-        int want = textWidthPx + url.getPaddingStart() + url.getPaddingEnd();
+-        if (want < 1) want = 1;
+-        if (url.getMinimumWidth() != want) {
+-            url.setMinimumWidth(want);
++        int min = textWidthPx + pad;
++        if (min < 1) min = 1;
++        if (url.getMinimumWidth() != min) {
++            url.setMinimumWidth(min);
+             changed = true;
+         }
++        ViewGroup.LayoutParams lp = url.getLayoutParams();
++        if (lp != null) {
++            if (!fit.widthSaved) {
++                fit.width = lp.width;
++                fit.widthSaved = true;
++                changed = true;
++            }
++            int layoutWidth = collapsedUrlLayoutWidth(textWidthPx, pad, maxViewWidthPx);
++            if (lp.width != layoutWidth) {
++                lp.width = layoutWidth;
++                url.setLayoutParams(lp);
++                changed = true;
++            }
++        }
+         return changed;
+     }
+ 
++    /** Layout width of the url field. Capped at the collapsed bar when that width is positive. */
++    static int collapsedUrlLayoutWidth(int textWidthPx, int padPx, int maxViewWidthPx) {
++        int want = textWidthPx + padPx;
++        if (want < 1) want = 1;
++        if (maxViewWidthPx <= 0 || want <= maxViewWidthPx) return want;
++        return maxViewWidthPx;
++    }
++
++    /**
++     * END when the domain does not fit in the capped field. Null when it fits or there is no cap.
++     */
++    static @Nullable TruncateAt collapsedEllipsize(
++            int textWidthPx, int padPx, int maxViewWidthPx) {
++        if (maxViewWidthPx <= 0) return null;
++        int room = maxViewWidthPx - padPx;
++        if (room < 1) room = 1;
++        if (textWidthPx > room) return TruncateAt.END;
++        return null;
++    }
++
+     /** Resting elevation, outline, foreground and parent clipping for the collapsed-bar relief. */
+     static final class Relief {
+         boolean saved;
+@@ -994,12 +1065,76 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         @Nullable ViewGroup container;
+     }
+ 
+-    /** Saved url-field ellipsize, minimum width and scroll, put back at rest. */
++    /** Saved url-field ellipsize, minimum width, scroll and layout width, put back at rest. */
+     static final class UrlFit {
+         boolean saved;
+         int minWidth;
+         int scrollX;
+         @Nullable TruncateAt ellipsize;
++        boolean widthSaved;
++        int width;
++    }
++
++    /** Resting alpha of a full-width edge line, put back when the bar is shown. */
++    static final class EdgeFade {
++        boolean saved;
++        float alpha;
++    }
++
++    /**
++     * Alpha of a full-width edge (toolbar hairline, bottom shadow). The resting alpha at progress
++     * 0, and 0 when the bar is fully collapsed.
++     */
++    static float edgeAlpha(float progress, float restingAlpha) {
++        if (!(progress > 0f)) return restingAlpha;
++        if (progress >= 1f) return 0f;
++        return restingAlpha * (1f - progress);
++    }
++
++    /** Fades an edge as the bar collapses and restores its alpha at rest. */
++    static void applyEdgeFade(@Nullable View edge, float progress, EdgeFade state) {
++        if (edge == null) return;
++        if (!(progress > 0f)) {
++            if (!state.saved) return;
++            if (edge.getAlpha() != state.alpha) edge.setAlpha(state.alpha);
++            state.saved = false;
++            return;
++        }
++        if (!state.saved) {
++            state.alpha = edge.getAlpha();
++            state.saved = true;
++        }
++        float next = edgeAlpha(progress, state.alpha);
++        if (edge.getAlpha() != next) edge.setAlpha(next);
++    }
++
++    /** Collapse runs only for a bottom toolbar. A top toolbar keeps stock hide-on-scroll. */
++    static boolean collapseApplies(boolean toolbarOnTop, int controlsPosition) {
++        if (toolbarOnTop) return false;
++        return controlsPosition == ControlsPosition.BOTTOM;
++    }
++
++    /**
++     * Shape after the bar has fully collapsed. A move back toward shown that stays inside
++     * {@link #SHAPE_DEAD_BAND} keeps the collapsed shape, so an end-of-page bounce does not open
++     * the full bar. Past that band the shape returns to rest and is 0 when the controls are shown.
++     */
++    static float heldShapeProgress(float offsetFraction, boolean wasCollapsed) {
++        if (!wasCollapsed || offsetFraction != offsetFraction) {
++            return shapeProgress(offsetFraction);
++        }
++        float back = 1f - offsetFraction;
++        if (!(back > SHAPE_DEAD_BAND)) return 1f;
++        float span = 1f - SHAPE_DEAD_BAND;
++        float remapped = 1f - (back - SHAPE_DEAD_BAND) / span;
++        return shapeProgress(remapped);
++    }
++
++    /** Stay collapsed until the shape has returned all the way to rest. */
++    static boolean nextCollapseHold(boolean wasCollapsed, float shaped) {
++        if (!(shaped > 0f)) return false;
++        if (shaped >= 1f) return true;
++        return wasCollapsed;
+     }
+ 
+     static void applyRelief(
+@@ -1124,6 +1259,24 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         return color;
+     }
+ 
++    private void fadeEdges(float progress) {
++        applyEdgeFade(findEdge(R.id.toolbar_hairline), progress, mToolbarEdge);
++        applyEdgeFade(findEdge(R.id.bottom_container_top_shadow), progress, mBottomEdge);
++    }
++
++    private @Nullable View findEdge(int id) {
++        View found = mControlContainer.getView().findViewById(id);
++        if (found != null) return found;
++        if (mAppBar != null) return mAppBar.getRootView().findViewById(id);
++        return null;
++    }
++
++    private void setCollapsedUrlWidth(View location, int widthPx) {
++        if (location instanceof LocationBarLayout layout) {
++            layout.setCollapsedUrlWidthPx(widthPx);
++        }
++    }
++
+     /** One-pixel stroke of the collapsed outline. Absent from the toolbar at rest. */
+     private final class Hairline extends Drawable {
+         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+index 7cd679574c..cde3bfba4a 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+@@ -21,6 +21,9 @@ import org.junit.runner.RunWith;
+ import org.robolectric.Robolectric;
+ 
+ import org.chromium.base.test.BaseRobolectricTestRunner;
++import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
++
++import org.chromium.chrome.browser.toolbar.BareFloatingPillController.EdgeFade;
+ import org.chromium.chrome.browser.toolbar.BareFloatingPillController.Relief;
+ import org.chromium.chrome.browser.toolbar.BareFloatingPillController.UrlFit;
+ 
+@@ -138,7 +141,7 @@ public class BareFloatingPillControllerTest {
+         assertEquals(View.GONE, hidden.getVisibility());
+ 
+         UrlFit fit = new UrlFit();
+-        assertTrue(BareFloatingPillController.fitUrl(url, 1f, text, fit));
++        assertTrue(BareFloatingPillController.fitUrl(url, 1f, text, 0, fit));
+         assertNull(url.getEllipsize());
+         assertEquals(0, url.getScrollX());
+         assertEquals(text + 10, url.getMinimumWidth());
+@@ -161,7 +164,7 @@ public class BareFloatingPillControllerTest {
+         assertEquals(1f, hidden.getAlpha(), EPS);
+         assertEquals(View.GONE, hidden.getVisibility());
+ 
+-        assertTrue(BareFloatingPillController.fitUrl(url, 0f, text, fit));
++        assertTrue(BareFloatingPillController.fitUrl(url, 0f, text, 0, fit));
+         assertEquals(TextUtils.TruncateAt.END, url.getEllipsize());
+         assertEquals(12, url.getScrollX());
+         assertEquals(8, url.getMinimumWidth());
+@@ -173,4 +176,127 @@ public class BareFloatingPillControllerTest {
+         assertTrue(parent.getClipChildren());
+         assertTrue(BareFloatingPillController.ACTION_SLOT_IDS.length >= 8);
+     }
++
++    @Test
++    public void testCollapsedUrlGrowsToTheDomainAndRestores() {
++        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
++        FrameLayout parent = new FrameLayout(activity);
++        TextView url = new TextView(activity);
++        String domain = "noai.duckduckgo.com";
++        url.setText(domain);
++        url.setEllipsize(TextUtils.TruncateAt.END);
++        url.setPadding(4, 0, 6, 0);
++        url.setScrollX(12);
++        url.setMinimumWidth(8);
++        url.setTranslationX(5f);
++        int text = (int) url.getPaint().measureText(domain);
++        int pad = url.getPaddingStart() + url.getPaddingEnd();
++        parent.addView(url, new FrameLayout.LayoutParams(30, 40));
++
++        UrlFit fit = new UrlFit();
++        int wide = text + pad + 40;
++        assertTrue(BareFloatingPillController.fitUrl(url, 1f, text, wide, fit));
++        assertNull(url.getEllipsize());
++        assertEquals(0, url.getScrollX());
++        assertEquals(text + pad, url.getMinimumWidth());
++        assertTrue(url.getLayoutParams().width >= text);
++        measure(parent, 800, 40);
++        assertTrue(url.getWidth() >= text);
++
++        int cap = pad + 8;
++        assertTrue(cap < text);
++        assertTrue(BareFloatingPillController.fitUrl(url, 1f, text, cap, fit));
++        assertEquals(TextUtils.TruncateAt.END, url.getEllipsize());
++        assertEquals(cap, url.getLayoutParams().width);
++        measure(parent, 800, 40);
++        assertEquals(cap, url.getWidth());
++
++        assertTrue(BareFloatingPillController.fitUrl(url, 0f, text, cap, fit));
++        assertEquals(TextUtils.TruncateAt.END, url.getEllipsize());
++        assertEquals(12, url.getScrollX());
++        assertEquals(8, url.getMinimumWidth());
++        assertEquals(30, url.getLayoutParams().width);
++        assertEquals(0f, url.getTranslationX(), EPS);
++    }
++
++    @Test
++    public void testEdgeFadeFollowsProgressAndRestores() {
++        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
++        View edge = new View(activity);
++        edge.setAlpha(1f);
++        EdgeFade fade = new EdgeFade();
++        BareFloatingPillController.applyEdgeFade(edge, 0.5f, fade);
++        assertEquals(0.5f, edge.getAlpha(), EPS);
++        BareFloatingPillController.applyEdgeFade(edge, 1f, fade);
++        assertEquals(0f, edge.getAlpha(), EPS);
++        assertEquals(View.VISIBLE, edge.getVisibility());
++        // progress 0 is the rest path apply() and resetVisuals() both take.
++        BareFloatingPillController.applyEdgeFade(edge, 0f, fade);
++        assertEquals(1f, edge.getAlpha(), EPS);
++        assertFalse(fade.saved);
++
++        edge.setAlpha(0.25f);
++        BareFloatingPillController.applyEdgeFade(edge, 1f, fade);
++        assertEquals(0f, edge.getAlpha(), EPS);
++        BareFloatingPillController.applyEdgeFade(edge, 0f, fade);
++        assertEquals(0.25f, edge.getAlpha(), EPS);
++        assertFalse(fade.saved);
++    }
++
++    @Test
++    public void testEndOfPageBounceKeepsTheCollapsedShape() {
++        boolean hold = false;
++        float hidden = BareFloatingPillController.heldShapeProgress(1f, hold);
++        hold = BareFloatingPillController.nextCollapseHold(hold, hidden);
++        assertEquals(1f, hidden, EPS);
++        assertTrue(hold);
++
++        float bounce = BareFloatingPillController.heldShapeProgress(0.95f, hold);
++        hold = BareFloatingPillController.nextCollapseHold(hold, bounce);
++        assertEquals(1f, bounce, EPS);
++        assertTrue(hold);
++        float band = 1f - BareFloatingPillController.SHAPE_DEAD_BAND;
++        assertEquals(1f, BareFloatingPillController.heldShapeProgress(band, true), EPS);
++
++        float shown = BareFloatingPillController.heldShapeProgress(0f, hold);
++        hold = BareFloatingPillController.nextCollapseHold(hold, shown);
++        assertEquals(0f, shown, EPS);
++        assertFalse(hold);
++
++        float mid = BareFloatingPillController.heldShapeProgress(0.5f, true);
++        assertTrue(mid < 1f);
++        assertTrue(mid > 0f);
++        assertTrue(BareFloatingPillController.heldShapeProgress(0.95f, false) < 1f);
++    }
++
++    @Test
++    public void testTopPositionDoesNotApply() {
++        assertFalse(
++                BareFloatingPillController.collapseApplies(true, ControlsPosition.BOTTOM));
++        assertFalse(BareFloatingPillController.collapseApplies(true, ControlsPosition.TOP));
++        assertFalse(BareFloatingPillController.collapseApplies(false, ControlsPosition.TOP));
++        assertTrue(
++                BareFloatingPillController.collapseApplies(false, ControlsPosition.BOTTOM));
++
++        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
++        View toolbar = new View(activity);
++        toolbar.setClipToOutline(false);
++        View hairline = new View(activity);
++        hairline.setAlpha(1f);
++        EdgeFade fade = new EdgeFade();
++        if (BareFloatingPillController.collapseApplies(true, ControlsPosition.TOP)) {
++            toolbar.setClipToOutline(true);
++            BareFloatingPillController.applyEdgeFade(hairline, 1f, fade);
++        }
++        assertFalse(toolbar.getClipToOutline());
++        assertEquals(1f, hairline.getAlpha(), EPS);
++        assertFalse(fade.saved);
++    }
++
++    private static void measure(FrameLayout parent, int width, int height) {
++        int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
++        int heightSpec = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY);
++        parent.measure(widthSpec, heightSpec);
++        parent.layout(0, 0, width, height);
++    }
+ }
