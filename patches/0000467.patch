@@ -1,0 +1,1609 @@
+diff --git a/cc/slim/damage_data.cc b/cc/slim/damage_data.cc
+index 05019cd..cf2a13b 100644
+--- a/cc/slim/damage_data.cc
++++ b/cc/slim/damage_data.cc
+@@ -10,9 +10,12 @@
+ 
+ namespace cc::slim {
+ 
+-DamageData::DamageData(bool property_changed, gfx::Rect visible_rect_in_target)
++DamageData::DamageData(bool property_changed,
++                       gfx::Rect visible_rect_in_target,
++                       bool has_backdrop_filter)
+     : property_changed(property_changed),
+-      visible_rect_in_target(visible_rect_in_target) {}
++      visible_rect_in_target(visible_rect_in_target),
++      has_backdrop_filter(has_backdrop_filter) {}
+ 
+ DamageData::~DamageData() = default;
+ 
+diff --git a/cc/slim/damage_data.h b/cc/slim/damage_data.h
+index e5b936f..b246d01 100644
+--- a/cc/slim/damage_data.h
++++ b/cc/slim/damage_data.h
+@@ -16,7 +16,9 @@ namespace cc::slim {
+ // Data used to compute damage.
+ struct DamageData {
+   DamageData();
+-  DamageData(bool property_changed, gfx::Rect visible_rect_in_target);
++  DamageData(bool property_changed,
++             gfx::Rect visible_rect_in_target,
++             bool has_backdrop_filter = false);
+   ~DamageData();
+ 
+   // If something that could have caused the content of the layer or render pass
+@@ -26,6 +28,9 @@ struct DamageData {
+   // This may be affected by occlusion, but should not be affected by damage
+   // since it is used to compute damage.
+   gfx::Rect visible_rect_in_target;
++  // The render pass has backdrop filters, so it also depends on whatever is
++  // drawn under it. Damage that overlaps the rect then damages all of it.
++  bool has_backdrop_filter = false;
+ };
+ 
+ // For a particular render pass, store the layer or render pass ID and the
+diff --git a/cc/slim/layer.cc b/cc/slim/layer.cc
+index 17e4a09..cec4cb4 100644
+--- a/cc/slim/layer.cc
++++ b/cc/slim/layer.cc
+@@ -12,9 +12,13 @@
+ #include "base/atomic_sequence_num.h"
+ #include "base/check.h"
+ #include "cc/paint/filter_operation.h"
++#include "cc/paint/filter_operations.h"
+ #include "cc/slim/layer_tree.h"
+ #include "cc/slim/layer_tree_impl.h"
+ #include "components/viz/common/quads/shared_quad_state.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "ui/gfx/geometry/rrect_f.h"
+ 
+ namespace cc::slim {
+ 
+@@ -348,6 +352,44 @@ void Layer::SetFilters(std::vector<Filter> filters) {
+   NotifySubtreeChanged();
+ }
+ 
++void Layer::SetBackdropFilters(cc::FilterOperations filters) {
++  if (backdrop_filters_ == filters) {
++    return;
++  }
++  backdrop_filters_ = std::move(filters);
++  NotifySubtreeChanged();
++}
++
++void Layer::SetBackdropFilterBounds(const SkPath& bounds) {
++  if (backdrop_filter_bounds_ && *backdrop_filter_bounds_ == bounds) {
++    return;
++  }
++  backdrop_filter_bounds_ = bounds;
++  NotifySubtreeChanged();
++}
++
++void Layer::SetBackdropFilterBounds(const gfx::RRectF& bounds) {
++  SetBackdropFilterBounds(SkPath::RRect(SkRRect(bounds)));
++}
++
++void Layer::ClearBackdropFilterBounds() {
++  if (!backdrop_filter_bounds_) {
++    return;
++  }
++  backdrop_filter_bounds_.reset();
++  NotifySubtreeChanged();
++}
++
++void Layer::SetBackdropFilterQuality(float quality) {
++  DCHECK_GT(quality, 0.f);
++  DCHECK_LE(quality, 1.f);
++  if (backdrop_filter_quality_ == quality) {
++    return;
++  }
++  backdrop_filter_quality_ = quality;
++  NotifySubtreeChanged();
++}
++
+ bool Layer::HasDrawableContent() const {
+   return is_drawable_;
+ }
+@@ -384,6 +426,10 @@ bool Layer::HasFilters() const {
+   return !filters_.empty();
+ }
+ 
++bool Layer::HasBackdropFilters() const {
++  return !backdrop_filters_.IsEmpty();
++}
++
+ cc::FilterOperations Layer::GetFilters() const {
+   return ToCcFilters(filters_);
+ }
+diff --git a/cc/slim/layer.h b/cc/slim/layer.h
+index 94bc735..6ecf23b 100644
+--- a/cc/slim/layer.h
++++ b/cc/slim/layer.h
+@@ -18,10 +18,12 @@
+ #include "cc/slim/frame_data.h"
+ #include "components/viz/common/quads/offset_tag.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/gfx/geometry/linear_gradient.h"
+ #include "ui/gfx/geometry/point_f.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/rrect_f.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/geometry/transform.h"
+ 
+@@ -224,6 +226,37 @@ class COMPONENT_EXPORT(CC_SLIM) Layer : public base::RefCounted<Layer> {
+   void SetGradientMask(const gfx::LinearGradient& gradient_mask);
+   const gfx::LinearGradient& gradient_mask() const { return gradient_mask_; }
+ 
++  // Set or get the filters applied to whatever has already been drawn into the
++  // target underneath this layer, within this layer's bounds, before this layer
++  // and its subtree are drawn on top. For example a blur gives a frosted look.
++  // A layer with non-empty backdrop filters always gets its own render pass,
++  // and the filters, bounds and quality below are handed to viz on the
++  // `CompositorRenderPassDrawQuad` for that pass.
++  // The layer (or its subtree) needs to draw something for the render pass to
++  // exist; a translucent solid color is enough. Backdrop filters are more
++  // expensive than regular filters. Use them sparingly, on small layers.
++  // Backdrop filters must not be set on the root layer.
++  void SetBackdropFilters(cc::FilterOperations filters);
++  const cc::FilterOperations& backdrop_filters() const {
++    return backdrop_filters_;
++  }
++
++  // Set or get the shape the backdrop filter result is clipped to, in layer
++  // space (same as `SetBounds`). It is also what viz uses to decide how much of
++  // the backdrop to read. When not set, the backdrop is clipped to the visible
++  // rect of the layer's render pass quad.
++  void SetBackdropFilterBounds(const SkPath& bounds);
++  void SetBackdropFilterBounds(const gfx::RRectF& bounds);
++  void ClearBackdropFilterBounds();
++  const std::optional<SkPath>& backdrop_filter_bounds() const {
++    return backdrop_filter_bounds_;
++  }
++
++  // Set or get the scale at which the backdrop is filtered, in (0, 1]. Lower is
++  // cheaper and softer. Only used when `backdrop_filters()` is non-empty.
++  void SetBackdropFilterQuality(float quality);
++  float backdrop_filter_quality() const { return backdrop_filter_quality_; }
++
+  protected:
+   friend class LayerTreeCcWrapper;
+   friend class LayerTreeImpl;
+@@ -238,6 +271,7 @@ class COMPONENT_EXPORT(CC_SLIM) Layer : public base::RefCounted<Layer> {
+   bool HasFilters() const;
+   cc::FilterOperations GetFilters() const;
+   bool HasNonTrivialMaskFilterInfo() const;
++  bool HasBackdropFilters() const;
+   // This method counts this layer, This is different from
+   // `NumDescendantsThatDrawContent` which counts descendent layers only.
+   int GetNumDrawingLayersInSubtree() const;
+@@ -308,6 +342,9 @@ class COMPONENT_EXPORT(CC_SLIM) Layer : public base::RefCounted<Layer> {
+   gfx::PointF transform_origin_;
+ 
+   std::vector<Filter> filters_;
++  cc::FilterOperations backdrop_filters_;
++  std::optional<SkPath> backdrop_filter_bounds_;
++  float backdrop_filter_quality_ = 1.0f;
+   gfx::RoundedCornersF rounded_corners_;
+   gfx::LinearGradient gradient_mask_;
+ 
+diff --git a/cc/slim/layer_tree_impl.cc b/cc/slim/layer_tree_impl.cc
+index 05f991a..7710f7a 100644
+--- a/cc/slim/layer_tree_impl.cc
++++ b/cc/slim/layer_tree_impl.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <optional>
+ #include <ranges>
+ #include <vector>
+ 
+@@ -22,6 +23,7 @@
+ #include "base/trace_event/typed_macros.h"
+ #include "cc/base/histograms.h"
+ #include "cc/base/region.h"
++#include "cc/paint/filter_operations.h"
+ #include "cc/slim/frame_data.h"
+ #include "cc/slim/frame_sink_impl.h"
+ #include "cc/slim/layer.h"
+@@ -40,6 +42,7 @@
+ #include "components/viz/common/quads/solid_color_draw_quad.h"
+ #include "components/viz/common/resources/resource_id.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/rect_conversions.h"
+ #include "ui/gfx/geometry/rect_f.h"
+@@ -581,6 +584,7 @@ void LayerTreeImpl::GenerateCompositorFrame(
+        /*opacity=*/1.0f);
+   // The root layer should not have any filters applied.
+   CHECK(root_->GetFilters().IsEmpty());
++  CHECK(!root_->HasBackdropFilters());
+ 
+   bool background_opaque = background_color_.isOpaque();
+   bool viewport_fully_occluded =
+@@ -744,6 +748,10 @@ void LayerTreeImpl::Draw(Layer& layer,
+     const int num_drawing_layers_in_subtree =
+         layer.GetNumDrawingLayersInSubtree();
+     const bool filters_needs_pass = layer.HasFilters();
++    // Backdrop filters are applied by viz to the target the render pass quad is
++    // drawn into, so the layer needs a pass of its own to have a quad to carry
++    // them.
++    const bool backdrop_filters_needs_pass = layer.HasBackdropFilters();
+     // There is no way to merge 2 rounded corners, so create a render pass so
+     // existing rounded corners can go into RenderPassDrawQuad, and the layer's
+     // rounded corners can go into quad its own pass.
+@@ -757,8 +765,8 @@ void LayerTreeImpl::Draw(Layer& layer,
+         !transform_to_target.Preserves2dAxisAlignment();
+     const bool opacity_needs_pass =
+         layer.opacity() != 1.0f && num_drawing_layers_in_subtree > 1;
+-    if (!filters_needs_pass && !clip_needs_pass && !mask_filter_needs_pass &&
+-        !opacity_needs_pass) {
++    if (!filters_needs_pass && !backdrop_filters_needs_pass &&
++        !clip_needs_pass && !mask_filter_needs_pass && !opacity_needs_pass) {
+       // Does not need new render pass.
+       // Compute new clip in target space.
+       gfx::RectF new_clip_in_target(gfx::SizeF(layer.bounds()));
+@@ -856,6 +864,19 @@ void LayerTreeImpl::Draw(Layer& layer,
+                                /*opacity=*/1.0f);
+     occlusion_in_new_pass = data.occlusion_in_target;
+ 
++    if (layer.HasBackdropFilters()) {
++      // The backdrop filter reads what is drawn under this layer, so layers
++      // drawn after this one must not be culled by occluders that are above
++      // this layer within its footprint.
++      if (transform_new_pass_to_parent_target.Preserves2dAxisAlignment()) {
++        parent_pass_occlusion.Subtract(
++            gfx::ToEnclosingRect(transform_new_pass_to_parent_target.MapRect(
++                gfx::RectF(new_pass_clip))));
++      } else {
++        parent_pass_occlusion.Clear();
++      }
++    }
++
+     // Apply new pass's occlusion to parent pass.
+     if (transform_new_pass_to_parent_target.Preserves2dAxisAlignment()) {
+       DCHECK(transform_new_pass_to_parent_target.Is2dTransform());
+@@ -912,6 +933,17 @@ void LayerTreeImpl::Draw(Layer& layer,
+   auto* quad =
+       parent_pass.CreateAndAppendDrawQuad<viz::CompositorRenderPassDrawQuad>();
+ 
++  // Quality and bounds only apply when there are backdrop filters. Pass the
++  // defaults otherwise so a layer without them produces the same quad as ever.
++  const bool has_backdrop_filters = layer.HasBackdropFilters();
++  float backdrop_filter_quality = 1.f;
++  cc::FilterOperations backdrop_filters;
++  std::optional<SkPath> backdrop_filter_bounds;
++  if (has_backdrop_filters) {
++    backdrop_filter_quality = layer.backdrop_filter_quality();
++    backdrop_filters = layer.backdrop_filters();
++    backdrop_filter_bounds = layer.backdrop_filter_bounds();
++  }
+   quad->SetAll(shared_quad_state, content_rect, content_rect,
+                /*needs_blending=*/true, new_pass->id,
+                /*mask_resource_id=*/viz::kInvalidResourceId,
+@@ -920,11 +952,10 @@ void LayerTreeImpl::Draw(Layer& layer,
+                /*filters_scale=*/scale_to_new_pass,
+                /*filters_origin=*/gfx::PointF(),
+                /*force_anti_aliasing_off=*/false,
+-               /*backdrop_filter_quality=*/1.f,
++               backdrop_filter_quality,
+                /*intersects_damage_under=*/true,
+-               /*pass_filters=*/layer.GetFilters(),
+-               /*pass_backdrop_filters=*/cc::FilterOperations(),
+-               /*pass_backdrop_filter_bounds=*/std::nullopt);
++               /*pass_filters=*/layer.GetFilters(), backdrop_filters,
++               backdrop_filter_bounds);
+ 
+   new_pass->output_rect = content_rect;
+ 
+@@ -932,7 +963,8 @@ void LayerTreeImpl::Draw(Layer& layer,
+   parent_pass_damage.emplace_back(
+       layer.id(),
+       DamageData(new_pass->has_damage_from_contributing_content,
+-                 transform_new_pass_to_parent_target.MapRect(content_rect)));
++                 transform_new_pass_to_parent_target.MapRect(content_rect),
++                 has_backdrop_filters));
+   data.render_pass_damage = std::move(parent_pass_damage);
+ 
+   data.frame->render_pass_list.push_back(std::move(new_pass));
+@@ -1116,6 +1148,26 @@ void LayerTreeImpl::ProcessDamageForRenderPass(
+     previous_data_itr++;
+   }
+ 
++  // A backdrop filter draws what is under it, so damage that overlaps the
++  // layer changes the layer's output even when nothing in the layer changed.
++  // Expanding to the whole layer is conservative: damage from above the layer
++  // also lands here. Each layer expands at most once, so this terminates.
++  bool expanded_for_backdrop;
++  do {
++    expanded_for_backdrop = false;
++    for (const auto& entry : data.render_pass_damage) {
++      if (!entry.second.has_backdrop_filter) {
++        continue;
++      }
++      const gfx::Rect& rect = entry.second.visible_rect_in_target;
++      if (damage.Contains(rect) || !damage.Intersects(rect)) {
++        continue;
++      }
++      damage.Union(rect);
++      expanded_for_backdrop = true;
++    }
++  } while (expanded_for_backdrop);
++
+   // Move pass damage data into `data.current_frame_damage`.
+   auto insert_result = data.current_frame_damage.try_emplace(
+       render_pass.id.value(), std::move(data.render_pass_damage));
+diff --git a/cc/slim/slim_layer_tree_compositor_frame_unittest.cc b/cc/slim/slim_layer_tree_compositor_frame_unittest.cc
+index 0e26485..3d5a5f0 100644
+--- a/cc/slim/slim_layer_tree_compositor_frame_unittest.cc
++++ b/cc/slim/slim_layer_tree_compositor_frame_unittest.cc
+@@ -43,6 +43,9 @@
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "third_party/skia/include/core/SkTileMode.h"
+ #include "ui/gfx/color_space.h"
+ #include "ui/gfx/geometry/linear_gradient.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -2852,6 +2855,291 @@ TEST_F(SlimLayerTreeCompositorFrameTest, OffsetTagClipping) {
+                       viz::HasClipRect(parent_clip_rect))));
+ }
+ 
++cc::FilterOperations BlurBackdropFilters(float sigma) {
++  return cc::FilterOperations(
++      {cc::FilterOperation::CreateBlurFilter(sigma, SkTileMode::kClamp)});
++}
++
++TEST_F(SlimLayerTreeCompositorFrameTest, NoBackdropFiltersLeavesQuadsUnchanged) {
++  auto root_layer = CreateSolidColorLayer(viewport_.size(), SkColors::kGray);
++  layer_tree_->SetRoot(root_layer);
++
++  auto child_layer = CreateSolidColorLayer(gfx::Size(40, 20), SkColors::kRed);
++  child_layer->SetPosition(gfx::PointF(10.0f, 30.0f));
++  root_layer->AddChild(child_layer);
++
++  auto expect_single_pass = [&]() {
++    viz::CompositorFrame frame = ProduceFrame();
++    ASSERT_EQ(frame.render_pass_list.size(), 1u);
++    EXPECT_THAT(
++        frame.render_pass_list.back()->quad_list,
++        ElementsAre(
++            AllOf(viz::IsSolidColorQuad(SkColors::kRed),
++                  viz::HasRect(gfx::Rect(40, 20)),
++                  viz::HasVisibleRect(gfx::Rect(40, 20)),
++                  viz::HasTransform(
++                      gfx::Transform::MakeTranslation(10.0f, 30.0f))),
++            AllOf(viz::IsSolidColorQuad(SkColors::kGray),
++                  viz::HasRect(viewport_), viz::HasVisibleRect(viewport_))));
++  };
++  expect_single_pass();
++
++  // Quality and bounds mean nothing without filters. They must not cost a
++  // render pass or reach the quad.
++  child_layer->SetBackdropFilterQuality(0.5f);
++  child_layer->SetBackdropFilterBounds(gfx::RRectF(gfx::RectF(40, 20), 10.0f));
++  expect_single_pass();
++
++  // Setting and then clearing the filters goes back to the same output.
++  child_layer->SetBackdropFilters(BlurBackdropFilters(8.0f));
++  {
++    viz::CompositorFrame frame = ProduceFrame();
++    EXPECT_EQ(frame.render_pass_list.size(), 2u);
++  }
++  child_layer->SetBackdropFilters(cc::FilterOperations());
++  expect_single_pass();
++
++  // A layer with only a foreground filter keeps the default backdrop fields.
++  child_layer->SetFilters({cc::slim::Filter::CreateBrightness(0.5f)});
++  {
++    viz::CompositorFrame frame = ProduceFrame();
++    ASSERT_EQ(frame.render_pass_list.size(), 2u);
++    auto& root_pass = frame.render_pass_list.back();
++    ASSERT_THAT(root_pass->quad_list,
++                ElementsAre(viz::IsCompositorRenderPassQuad(),
++                            viz::IsSolidColorQuad(SkColors::kGray)));
++    auto* render_pass_quad = viz::CompositorRenderPassDrawQuad::MaterialCast(
++        root_pass->quad_list.ElementAt(0));
++    EXPECT_THAT(render_pass_quad->filters.operations(),
++                ElementsAre(cc::FilterOperation::CreateBrightnessFilter(0.5f)));
++    EXPECT_TRUE(render_pass_quad->backdrop_filters.IsEmpty());
++    EXPECT_EQ(render_pass_quad->backdrop_filter_quality, 1.0f);
++    EXPECT_FALSE(render_pass_quad->backdrop_filter_bounds.has_value());
++  }
++}
++
++TEST_F(SlimLayerTreeCompositorFrameTest, BackdropFilters) {
++  auto root_layer = CreateSolidColorLayer(viewport_.size(), SkColors::kGray);
++  layer_tree_->SetRoot(root_layer);
++
++  const SkColor4f tint{1.0f, 1.0f, 1.0f, 0.5f};
++  auto backdrop_layer = CreateSolidColorLayer(gfx::Size(40, 20), tint);
++  backdrop_layer->SetPosition(gfx::PointF(10.0f, 30.0f));
++  backdrop_layer->SetRoundedCorner(gfx::RoundedCornersF(10.0f));
++  backdrop_layer->SetBackdropFilters(BlurBackdropFilters(8.0f));
++  const gfx::RRectF backdrop_bounds(gfx::RectF(40, 20), 10.0f);
++  backdrop_layer->SetBackdropFilterBounds(backdrop_bounds);
++  backdrop_layer->SetBackdropFilterQuality(0.5f);
++  root_layer->AddChild(backdrop_layer);
++
++  viz::CompositorFrame frame = ProduceFrame();
++  // The backdrop filter layer gets its own render pass.
++  ASSERT_EQ(frame.render_pass_list.size(), 2u);
++  auto& child_pass = frame.render_pass_list.front();
++  EXPECT_EQ(child_pass->output_rect, gfx::Rect(40, 20));
++  ASSERT_THAT(child_pass->quad_list,
++              ElementsAre(AllOf(viz::IsSolidColorQuad(tint),
++                                viz::HasRect(gfx::Rect(40, 20)),
++                                viz::HasVisibleRect(gfx::Rect(40, 20)),
++                                viz::HasTransform(gfx::Transform()))));
++
++  auto& root_pass = frame.render_pass_list.back();
++  ASSERT_THAT(
++      root_pass->quad_list,
++      ElementsAre(AllOf(viz::IsCompositorRenderPassQuad(child_pass->id),
++                        viz::HasRect(gfx::Rect(40, 20)),
++                        viz::HasVisibleRect(gfx::Rect(40, 20)),
++                        viz::HasTransform(
++                            gfx::Transform::MakeTranslation(10.0f, 30.0f))),
++                  AllOf(viz::IsSolidColorQuad(SkColors::kGray),
++                        viz::HasRect(viewport_))));
++
++  auto* render_pass_quad = viz::CompositorRenderPassDrawQuad::MaterialCast(
++      root_pass->quad_list.ElementAt(0));
++  EXPECT_THAT(render_pass_quad->backdrop_filters.operations(),
++              ElementsAre(cc::FilterOperation::CreateBlurFilter(
++                  8.0f, SkTileMode::kClamp)));
++  EXPECT_EQ(render_pass_quad->backdrop_filter_quality, 0.5f);
++  ASSERT_TRUE(render_pass_quad->backdrop_filter_bounds.has_value());
++  EXPECT_EQ(*render_pass_quad->backdrop_filter_bounds,
++            SkPath::RRect(SkRRect(backdrop_bounds)));
++  EXPECT_TRUE(render_pass_quad->filters.IsEmpty());
++
++  // Without explicit bounds viz falls back to the quad, so none are sent.
++  backdrop_layer->ClearBackdropFilterBounds();
++  frame = ProduceFrame();
++  ASSERT_EQ(frame.render_pass_list.size(), 2u);
++  render_pass_quad = viz::CompositorRenderPassDrawQuad::MaterialCast(
++      frame.render_pass_list.back()->quad_list.ElementAt(0));
++  EXPECT_FALSE(render_pass_quad->backdrop_filter_bounds.has_value());
++  EXPECT_EQ(render_pass_quad->backdrop_filter_quality, 0.5f);
++}
++
++TEST_F(SlimLayerTreeCompositorFrameTest, BackdropFiltersWithScale) {
++  auto root_layer = CreateSolidColorLayer(viewport_.size(), SkColors::kGray);
++  layer_tree_->SetRoot(root_layer);
++
++  // Bounds are in layer space. The scale reaches viz through `filters_scale`.
++  auto backdrop_layer =
++      CreateSolidColorLayer(gfx::Size(80, 40), SkColor4f{1, 1, 1, 0.5f});
++  backdrop_layer->SetTransform(gfx::Transform::MakeScale(0.5f));
++  backdrop_layer->SetPosition(gfx::PointF(10.0f, 10.0f));
++  backdrop_layer->SetBackdropFilters(BlurBackdropFilters(8.0f));
++  const gfx::RRectF backdrop_bounds(gfx::RectF(80, 40), 20.0f);
++  backdrop_layer->SetBackdropFilterBounds(backdrop_bounds);
++  root_layer->AddChild(backdrop_layer);
++
++  viz::CompositorFrame frame = ProduceFrame();
++  ASSERT_EQ(frame.render_pass_list.size(), 2u);
++  EXPECT_EQ(frame.render_pass_list.front()->output_rect, gfx::Rect(40, 20));
++  auto* render_pass_quad = viz::CompositorRenderPassDrawQuad::MaterialCast(
++      frame.render_pass_list.back()->quad_list.ElementAt(0));
++  EXPECT_EQ(render_pass_quad->rect, gfx::Rect(40, 20));
++  EXPECT_EQ(render_pass_quad->filters_scale, gfx::Vector2dF(0.5f, 0.5f));
++  ASSERT_TRUE(render_pass_quad->backdrop_filter_bounds.has_value());
++  EXPECT_EQ(*render_pass_quad->backdrop_filter_bounds,
++            SkPath::RRect(SkRRect(backdrop_bounds)));
++}
++
++TEST_F(SlimLayerTreeCompositorFrameTest, BackdropFilterDamage) {
++  auto root_layer = CreateSolidColorLayer(viewport_.size(), SkColors::kGray);
++  layer_tree_->SetRoot(root_layer);
++
++  // Drawn under the backdrop layer and overlaps it.
++  auto under_layer = CreateSolidColorLayer(gfx::Size(30, 30), SkColors::kRed);
++  root_layer->AddChild(under_layer);
++  // Drawn under the backdrop layer, far from it.
++  auto far_layer = CreateSolidColorLayer(gfx::Size(10, 10), SkColors::kGreen);
++  far_layer->SetPosition(gfx::PointF(80.0f, 80.0f));
++  root_layer->AddChild(far_layer);
++
++  auto backdrop_layer =
++      CreateSolidColorLayer(gfx::Size(40, 40), SkColor4f{1, 1, 1, 0.5f});
++  backdrop_layer->SetPosition(gfx::PointF(10.0f, 10.0f));
++  backdrop_layer->SetBackdropFilters(BlurBackdropFilters(8.0f));
++  root_layer->AddChild(backdrop_layer);
++
++  {
++    viz::CompositorFrame frame = ProduceFrame();
++    ASSERT_EQ(frame.render_pass_list.size(), 2u);
++    EXPECT_EQ(frame.render_pass_list.back()->damage_rect, viewport_);
++  }
++
++  // Only what is under the backdrop layer changed. The layer draws it, so its
++  // whole rect is damaged too.
++  under_layer->SetBackgroundColor(SkColors::kBlue);
++  {
++    viz::CompositorFrame frame = ProduceFrame();
++    ASSERT_EQ(frame.render_pass_list.size(), 2u);
++    EXPECT_EQ(frame.render_pass_list.back()->damage_rect,
++              gfx::Rect(0, 0, 50, 50));
++    EXPECT_TRUE(frame.render_pass_list.front()->damage_rect.IsEmpty());
++  }
++
++  // A change that does not overlap the backdrop layer does not damage it.
++  far_layer->SetBackgroundColor(SkColors::kBlue);
++  {
++    viz::CompositorFrame frame = ProduceFrame();
++    ASSERT_EQ(frame.render_pass_list.size(), 2u);
++    EXPECT_EQ(frame.render_pass_list.back()->damage_rect,
++              gfx::Rect(80, 80, 10, 10));
++  }
++
++  // Changing the filters damages the layer.
++  backdrop_layer->SetBackdropFilters(BlurBackdropFilters(4.0f));
++  {
++    viz::CompositorFrame frame = ProduceFrame();
++    ASSERT_EQ(frame.render_pass_list.size(), 2u);
++    EXPECT_EQ(frame.render_pass_list.back()->damage_rect,
++              gfx::Rect(10, 10, 40, 40));
++  }
++}
++
++TEST_F(SlimLayerTreeCompositorFrameTest, BackdropFilterDoesNotCullWhatItReads) {
++  auto root_layer = CreateSolidColorLayer(viewport_.size(), SkColors::kGray);
++  layer_tree_->SetRoot(root_layer);
++
++  auto backdrop_layer =
++      CreateSolidColorLayer(gfx::Size(40, 40), SkColor4f{1, 1, 1, 0.5f});
++  backdrop_layer->SetBackdropFilters(BlurBackdropFilters(8.0f));
++  root_layer->AddChild(backdrop_layer);
++
++  // An opaque layer above the backdrop layer covers the left strip of both it
++  // and the layer under it.
++  auto cover_layer = CreateSolidColorLayer(gfx::Size(20, 100), SkColors::kBlue);
++  root_layer->AddChild(cover_layer);
++
++  viz::CompositorFrame frame = ProduceFrame();
++  ASSERT_EQ(frame.render_pass_list.size(), 2u);
++  auto& child_pass = frame.render_pass_list.front();
++  // Without backdrop filters the gray layer would be culled to x >= 20. The
++  // blur reads gray pixels up to the edge of the backdrop layer, so the gray
++  // layer must not be culled by anything over the backdrop layer's rect.
++  EXPECT_THAT(
++      frame.render_pass_list.back()->quad_list,
++      ElementsAre(viz::IsSolidColorQuad(SkColors::kBlue),
++                  viz::IsCompositorRenderPassQuad(child_pass->id),
++                  AllOf(viz::IsSolidColorQuad(SkColors::kGray),
++                        viz::HasVisibleRect(viewport_))));
++}
++
++TEST_F(SlimLayerTreeCompositorFrameTest, OffsetTagBackdropFilters) {
++  layer_tree_->set_background_color(SkColors::kGreen);
++  auto root_layer = Layer::Create();
++  layer_tree_->SetRoot(root_layer);
++
++  // Stands in for the page. It provides the OffsetTag value.
++  auto surface_layer = SurfaceLayer::Create();
++  surface_layer->SetBounds(viewport_.size());
++  const base::UnguessableToken token = base::UnguessableToken::Create();
++  const viz::FrameSinkId frame_sink_id(1u, 2u);
++  const viz::SurfaceId surface_id(frame_sink_id,
++                                  viz::LocalSurfaceId(3u, 4u, token));
++  surface_layer->SetSurfaceId(surface_id,
++                              cc::DeadlinePolicy::UseDefaultDeadline());
++  surface_layer->SetIsDrawable(true);
++  root_layer->AddChild(surface_layer);
++
++  const SkColor4f tint{1.0f, 1.0f, 1.0f, 0.5f};
++  auto container_layer = Layer::Create();
++  auto backdrop_layer = CreateSolidColorLayer(gfx::Size(40, 20), tint);
++  backdrop_layer->SetPosition(gfx::PointF(10.0f, 30.0f));
++  backdrop_layer->SetBackdropFilters(BlurBackdropFilters(8.0f));
++  backdrop_layer->SetBackdropFilterBounds(
++      gfx::RRectF(gfx::RectF(40, 20), 10.0f));
++  container_layer->AddChild(backdrop_layer);
++  root_layer->AddChild(container_layer);
++
++  const auto offset_tag = viz::OffsetTag::CreateRandom();
++  const viz::OffsetTagConstraints constraints(0, 0, -10.0f, 0);
++  surface_layer->RegisterOffsetTag(offset_tag, constraints);
++  container_layer->SetOffsetTag(offset_tag);
++
++  const viz::CompositorFrame frame = ProduceFrame();
++  ASSERT_THAT(frame.render_pass_list, testing::SizeIs(2));
++  auto* child_pass = frame.render_pass_list[0].get();
++  auto* root_pass = frame.render_pass_list[1].get();
++
++  // The OffsetTag is on the quad that draws the backdrop pass, since that is
++  // what viz moves. The quad inside the pass is positioned by the pass.
++  EXPECT_THAT(
++      root_pass->quad_list,
++      testing::ElementsAre(
++          testing::AllOf(viz::IsCompositorRenderPassQuad(child_pass->id),
++                         viz::HasOffsetTag(offset_tag)),
++          testing::AllOf(viz::IsSurfaceQuad(), viz::HasOffsetTag({})),
++          testing::AllOf(viz::IsSolidColorQuad(SkColors::kGreen),
++                         viz::HasOffsetTag({}))));
++  EXPECT_THAT(child_pass->quad_list,
++              testing::ElementsAre(testing::AllOf(
++                  viz::IsSolidColorQuad(tint), viz::HasOffsetTag({}))));
++
++  auto* render_pass_quad = viz::CompositorRenderPassDrawQuad::MaterialCast(
++      root_pass->quad_list.ElementAt(0));
++  EXPECT_FALSE(render_pass_quad->backdrop_filters.IsEmpty());
++  EXPECT_TRUE(render_pass_quad->backdrop_filter_bounds.has_value());
++}
++
+ }  // namespace
+ 
+ }  // namespace cc::slim
+diff --git a/cc/slim/slim_layer_unittest.cc b/cc/slim/slim_layer_unittest.cc
+index 06aac8d..5945dd8 100644
+--- a/cc/slim/slim_layer_unittest.cc
++++ b/cc/slim/slim_layer_unittest.cc
+@@ -3,12 +3,15 @@
+ // found in the LICENSE file.
+ 
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+ #include "base/memory/ref_counted.h"
+ #include "base/unguessable_token.h"
+ #include "cc/layers/deadline_policy.h"
++#include "cc/paint/filter_operation.h"
++#include "cc/paint/filter_operations.h"
+ #include "cc/resources/ui_resource_manager.h"
+ #include "cc/slim/filter.h"
+ #include "cc/slim/layer.h"
+@@ -24,9 +27,14 @@
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "third_party/skia/include/core/SkTileMode.h"
+ #include "ui/gfx/geometry/point_f.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/rrect_f.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/geometry/transform.h"
+ 
+@@ -149,6 +157,24 @@ TEST(SlimLayerTest, LayerProperties) {
+   EXPECT_TRUE(layer->HasNonTrivialMaskFilterInfo());
+   layer->SetGradientMask(gfx::LinearGradient());
+   EXPECT_FALSE(layer->HasNonTrivialMaskFilterInfo());
++
++  EXPECT_TRUE(layer->backdrop_filters().IsEmpty());
++  EXPECT_EQ(layer->backdrop_filter_bounds(), std::nullopt);
++  EXPECT_EQ(layer->backdrop_filter_quality(), 1.0f);
++  const cc::FilterOperations backdrop_filters(
++      {cc::FilterOperation::CreateBlurFilter(8.0f, SkTileMode::kClamp)});
++  layer->SetBackdropFilters(backdrop_filters);
++  EXPECT_EQ(layer->backdrop_filters(), backdrop_filters);
++  const gfx::RRectF backdrop_bounds(gfx::RectF(10, 20), 5.0f);
++  layer->SetBackdropFilterBounds(backdrop_bounds);
++  EXPECT_EQ(layer->backdrop_filter_bounds(),
++            SkPath::RRect(SkRRect(backdrop_bounds)));
++  layer->SetBackdropFilterQuality(0.5f);
++  EXPECT_EQ(layer->backdrop_filter_quality(), 0.5f);
++  layer->ClearBackdropFilterBounds();
++  EXPECT_EQ(layer->backdrop_filter_bounds(), std::nullopt);
++  layer->SetBackdropFilters(cc::FilterOperations());
++  EXPECT_TRUE(layer->backdrop_filters().IsEmpty());
+ }
+ 
+ TEST(SlimLayerTest, SurfaceLayerProperties) {
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+index 03d7796..25c1619 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+@@ -2236,6 +2236,9 @@ public class ToolbarManager
+                         this::isUrlBarFocused,
+                         this::expandBottomControlsForPill);
+         mBareFloatingPillController.setActiveTabSupplier(mActivityTabProvider.asObservable());
++        if (BareCollapsedBarBackdrop.BARE_COLLAPSED_BAR_BACKDROP_BLUR) {
++            mBareFloatingPillController.setBackdropSink(mToolbar::setBareCollapsedBarBackdrop);
++        }
+     }
+ 
+     private void expandBottomControlsForPill() {
+diff --git a/chrome/browser/android/BUILD.gn b/chrome/browser/android/BUILD.gn
+index a9a4bb8..74ce2d0 100644
+--- a/chrome/browser/android/BUILD.gn
++++ b/chrome/browser/android/BUILD.gn
+@@ -418,6 +418,8 @@ if (is_android) {
+       "compositor/decoration_tab_title.h",
+       "compositor/decoration_title.cc",
+       "compositor/decoration_title.h",
++      "compositor/layer/bare_collapsed_bar_backdrop_layer.cc",
++      "compositor/layer/bare_collapsed_bar_backdrop_layer.h",
+       "compositor/layer/content_layer.cc",
+       "compositor/layer/content_layer.h",
+       "compositor/layer/contextual_search_layer.cc",
+diff --git a/chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.cc b/chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.cc
+new file mode 100644
+index 0000000..8cb020d
+--- /dev/null
++++ b/chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.cc
+@@ -0,0 +1,83 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.h"
++
++#include "base/memory/scoped_refptr.h"
++#include "cc/paint/filter_operation.h"
++#include "cc/paint/filter_operations.h"
++#include "cc/slim/layer.h"
++#include "cc/slim/solid_color_layer.h"
++#include "components/viz/common/quads/offset_tag.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkTileMode.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/rrect_f.h"
++#include "ui/gfx/geometry/size_conversions.h"
++
++namespace android {
++
++// static
++scoped_refptr<BareCollapsedBarBackdropLayer>
++BareCollapsedBarBackdropLayer::Create() {
++  return base::WrapRefCounted(new BareCollapsedBarBackdropLayer());
++}
++
++BareCollapsedBarBackdropLayer::BareCollapsedBarBackdropLayer()
++    : container_(cc::slim::Layer::Create()),
++      backdrop_layer_(cc::slim::SolidColorLayer::Create()) {
++  backdrop_layer_->SetIsDrawable(true);
++  container_->AddChild(backdrop_layer_);
++  container_->SetHideLayerAndSubtree(true);
++}
++
++BareCollapsedBarBackdropLayer::~BareCollapsedBarBackdropLayer() = default;
++
++scoped_refptr<cc::slim::Layer> BareCollapsedBarBackdropLayer::layer() {
++  return container_;
++}
++
++void BareCollapsedBarBackdropLayer::SetParams(const Params& params) {
++  params_ = params;
++
++  const gfx::RectF& rect = params_.rect;
++  backdrop_layer_->SetPosition(rect.origin());
++  backdrop_layer_->SetBounds(gfx::ToRoundedSize(rect.size()));
++  backdrop_layer_->SetBackgroundColor(SkColor4f::FromColor(params_.tint));
++  backdrop_layer_->SetRoundedCorner(
++      gfx::RoundedCornersF(params_.corner_radius));
++
++  // The blur is sampled only inside the rounded rect, so its corners match the
++  // tint on top of it.
++  backdrop_layer_->SetBackdropFilterBounds(gfx::RRectF(
++      gfx::RectF(backdrop_layer_->bounds().width(),
++                 backdrop_layer_->bounds().height()),
++      params_.corner_radius));
++  backdrop_layer_->SetBackdropFilterQuality(params_.blur_quality);
++  if (params_.blur_sigma > 0.f) {
++    backdrop_layer_->SetBackdropFilters(
++        cc::FilterOperations({cc::FilterOperation::CreateBlurFilter(
++            params_.blur_sigma, SkTileMode::kClamp)}));
++  } else {
++    backdrop_layer_->SetBackdropFilters(cc::FilterOperations());
++  }
++
++  UpdateVisibility();
++}
++
++void BareCollapsedBarBackdropLayer::SetOffsetTag(
++    const viz::OffsetTag& offset_tag) {
++  offset_tag_ = offset_tag;
++  container_->SetOffsetTag(offset_tag);
++  UpdateVisibility();
++}
++
++void BareCollapsedBarBackdropLayer::UpdateVisibility() {
++  const bool show = params_.visible && offset_tag_ && !params_.rect.IsEmpty();
++  container_->SetHideLayerAndSubtree(!show);
++}
++
++}  // namespace android
+diff --git a/chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.h b/chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.h
+new file mode 100644
+index 0000000..78c259f
+--- /dev/null
++++ b/chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.h
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_ANDROID_COMPOSITOR_LAYER_BARE_COLLAPSED_BAR_BACKDROP_LAYER_H_
++#define CHROME_BROWSER_ANDROID_COMPOSITOR_LAYER_BARE_COLLAPSED_BAR_BACKDROP_LAYER_H_
++
++#include "base/memory/scoped_refptr.h"
++#include "chrome/browser/android/compositor/layer/layer.h"
++#include "components/viz/common/quads/offset_tag.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/geometry/rect_f.h"
++
++namespace cc::slim {
++class Layer;
++class SolidColorLayer;
++}  // namespace cc::slim
++
++namespace android {
++
++// Draws a frosted, translucent rounded rect: a blur of whatever is drawn under
++// it, plus a flat tint. It backs the collapsed bottom address bar so the page
++// scrolling behind the bar is visible through it, blurred.
++//
++// The rect is fixed. It is positioned as if the bottom controls were fully
++// shown and moved with the bottom controls OffsetTag, so it follows the
++// controls while the page scrolls. It is hidden unless it has a tag.
++class BareCollapsedBarBackdropLayer : public Layer {
++ public:
++  struct Params {
++    bool visible = false;
++    // In compositor pixels, with the bottom controls fully shown.
++    gfx::RectF rect;
++    float corner_radius = 0.f;
++    float blur_sigma = 0.f;
++    // Sent to viz as the backdrop filter quality. In (0, 1].
++    float blur_quality = 1.f;
++    SkColor tint = SK_ColorTRANSPARENT;
++  };
++
++  static scoped_refptr<BareCollapsedBarBackdropLayer> Create();
++
++  BareCollapsedBarBackdropLayer(const BareCollapsedBarBackdropLayer&) = delete;
++  BareCollapsedBarBackdropLayer& operator=(
++      const BareCollapsedBarBackdropLayer&) = delete;
++
++  // Implements Layer.
++  scoped_refptr<cc::slim::Layer> layer() override;
++
++  void SetParams(const Params& params);
++
++  // The tag that moves the bottom controls. An empty tag hides the layer, since
++  // there is then no way to keep it with the bar.
++  void SetOffsetTag(const viz::OffsetTag& offset_tag);
++
++ protected:
++  BareCollapsedBarBackdropLayer();
++  ~BareCollapsedBarBackdropLayer() override;
++
++ private:
++  void UpdateVisibility();
++
++  // Carries the OffsetTag.
++  scoped_refptr<cc::slim::Layer> container_;
++  // Has the backdrop filter and the tint.
++  scoped_refptr<cc::slim::SolidColorLayer> backdrop_layer_;
++
++  Params params_;
++  viz::OffsetTag offset_tag_;
++};
++
++}  // namespace android
++
++#endif  // CHROME_BROWSER_ANDROID_COMPOSITOR_LAYER_BARE_COLLAPSED_BAR_BACKDROP_LAYER_H_
+diff --git a/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.cc b/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.cc
+index 3166074..6fd729d 100644
+--- a/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.cc
++++ b/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.cc
+@@ -8,10 +8,12 @@
+ #include "base/android/jni_array.h"
+ #include "cc/input/android/offset_tag_android.h"
+ #include "cc/slim/solid_color_layer.h"
++#include "chrome/browser/android/compositor/layer/bare_collapsed_bar_backdrop_layer.h"
+ #include "chrome/browser/android/compositor/layer/toolbar_layer.h"
+ #include "components/viz/common/quads/offset_tag.h"
+ #include "ui/android/resources/resource_manager_impl.h"
+ #include "ui/gfx/android/java_bitmap.h"
++#include "ui/gfx/geometry/rect_f.h"
+ 
+ // Must come after all headers that specialize FromJniType() / ToJniType().
+ #include "chrome/browser/ui/android/toolbar/jni_headers/TopToolbarSceneLayer_jni.h"
+@@ -56,17 +58,55 @@ void TopToolbarSceneLayer::UpdateToolbarLayer(
+   }
+ 
+   toolbar_layer_->layer()->SetHideLayerAndSubtree(!visible);
++
++  // The tag is wanted even while the toolbar layer is hidden, since the
++  // collapsed bar backdrop follows the bottom controls without it.
++  viz::OffsetTag offset_tag = cc::android::FromJavaOffsetTag(env, joffset_tag);
++  toolbar_offset_tag_ = offset_tag;
++  if (collapsed_bar_backdrop_layer_) {
++    collapsed_bar_backdrop_layer_->SetOffsetTag(offset_tag);
++  }
++
+   if (!visible) {
+     return;
+   }
+ 
+-  viz::OffsetTag offset_tag = cc::android::FromJavaOffsetTag(env, joffset_tag);
+   toolbar_layer_->PushResource(toolbar_resource_id, toolbar_background_color,
+                                anonymize, url_bar_color, url_bar_resource_id,
+                                x_offset, y_offset, legacy_content_offset, false,
+                                !show_shadow, offset_tag);
+ }
+ 
++void TopToolbarSceneLayer::UpdateCollapsedBarBackdrop(JNIEnv* env,
++                                                      bool visible,
++                                                      float left,
++                                                      float top,
++                                                      float width,
++                                                      float height,
++                                                      float corner_radius,
++                                                      float blur_sigma,
++                                                      float blur_quality,
++                                                      int32_t tint_color) {
++  if (!collapsed_bar_backdrop_layer_) {
++    if (!visible) {
++      return;
++    }
++    collapsed_bar_backdrop_layer_ = BareCollapsedBarBackdropLayer::Create();
++    collapsed_bar_backdrop_layer_->SetOffsetTag(toolbar_offset_tag_);
++    // Over the page content and under the toolbar layer.
++    layer_->InsertChild(collapsed_bar_backdrop_layer_->layer(), 1);
++  }
++
++  BareCollapsedBarBackdropLayer::Params params;
++  params.visible = visible;
++  params.rect = gfx::RectF(left, top, width, height);
++  params.corner_radius = corner_radius;
++  params.blur_sigma = blur_sigma;
++  params.blur_quality = blur_quality;
++  params.tint = static_cast<SkColor>(tint_color);
++  collapsed_bar_backdrop_layer_->SetParams(params);
++}
++
+ void TopToolbarSceneLayer::UpdateProgressBar(
+     JNIEnv* env,
+     int32_t progress_bar_x,
+diff --git a/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.h b/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.h
+index c4317b0..6666c74 100644
+--- a/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.h
++++ b/chrome/browser/android/compositor/scene_layer/top_toolbar_scene_layer.h
+@@ -9,6 +9,7 @@
+ #include "base/android/jni_weak_ref.h"
+ #include "base/android/scoped_java_ref.h"
+ #include "chrome/browser/ui/android/layouts/scene_layer.h"
++#include "components/viz/common/quads/offset_tag.h"
+ #include "ui/android/resources/resource_manager_impl.h"
+ 
+ namespace cc::slim {
+@@ -17,6 +18,7 @@ class Layer;
+ 
+ namespace android {
+ 
++class BareCollapsedBarBackdropLayer;
+ class ToolbarLayer;
+ 
+ class TopToolbarSceneLayer : public SceneLayer {
+@@ -64,6 +66,20 @@ class TopToolbarSceneLayer : public SceneLayer {
+                          bool progress_bar_visual_update_available,
+                          bool visible);
+ 
++  // Shows or hides the backdrop blur behind the collapsed bottom bar. The rect
++  // is in compositor pixels with the bottom controls fully shown. It is moved
++  // with the same OffsetTag as the toolbar.
++  void UpdateCollapsedBarBackdrop(JNIEnv* env,
++                                  bool visible,
++                                  float left,
++                                  float top,
++                                  float width,
++                                  float height,
++                                  float corner_radius,
++                                  float blur_sigma,
++                                  float blur_quality,
++                                  int32_t tint_color);
++
+   void SetContentTree(JNIEnv* env,
+                       const base::android::JavaRef<jobject>& jcontent_tree);
+ 
+@@ -76,6 +92,8 @@ class TopToolbarSceneLayer : public SceneLayer {
+   SkColor background_color_;
+   scoped_refptr<cc::slim::Layer> content_container_;
+   scoped_refptr<ToolbarLayer> toolbar_layer_;
++  scoped_refptr<BareCollapsedBarBackdropLayer> collapsed_bar_backdrop_layer_;
++  viz::OffsetTag toolbar_offset_tag_;
+ };
+ 
+ }  // namespace android
+diff --git a/chrome/browser/ui/android/toolbar/BUILD.gn b/chrome/browser/ui/android/toolbar/BUILD.gn
+index 7657155..720d74b 100644
+--- a/chrome/browser/ui/android/toolbar/BUILD.gn
++++ b/chrome/browser/ui/android/toolbar/BUILD.gn
+@@ -140,6 +140,7 @@ android_library("core_java") {
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarFeatures.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarHairlineView.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarIntentMetadata.java",
++    "java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdrop.java",
+     "java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java",
+     "java/src/org/chromium/chrome/browser/toolbar/BareMinimalLayoutToggle.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ToolbarLongPressMenuHandler.java",
+@@ -479,6 +480,7 @@ android_resources("java_resources") {
+ robolectric_library("junit") {
+   resources_package = "org.chromium.chrome.browser.toolbar"
+   sources = [
++    "java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdropTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java",
+     "java/src/org/chromium/chrome/browser/omnibox/ToolbarPhoneCollapsedUrlWidthTest.java",
+     "java/src/org/chromium/chrome/browser/toolbar/ConstraintsCheckerTest.java",
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdrop.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdrop.java
+new file mode 100644
+index 0000000..b566093
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdrop.java
+@@ -0,0 +1,158 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.toolbar;
++
++import androidx.annotation.ColorInt;
++
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.ui.util.ColorUtils;
++
++import java.util.Objects;
++
++/**
++ * A frosted backdrop for the collapsed bottom address bar. The compositor blurs the page behind a
++ * fixed rounded rect, and the Java bar draws only its text over it.
++ *
++ * <p>This is a feasibility spike. The rect is the bar's final collapsed rect and does not follow
++ * the bar while it animates, so the backdrop is only shown once the bar is at, or very near, that
++ * rect. Switch it off by setting {@link #BARE_COLLAPSED_BAR_BACKDROP_BLUR} to false.
++ */
++@NullMarked
++public final class BareCollapsedBarBackdrop {
++    /**
++     * The one switch for the spike. When false nothing is pushed to the compositor, the bar keeps
++     * drawing its own background, and no new layer is created.
++     */
++    public static final boolean BARE_COLLAPSED_BAR_BACKDROP_BLUR = true;
++
++    /** Blur standard deviation, in dp. Scaled to px with the display density. */
++    static final float BLUR_SIGMA_DP = 20f;
++
++    /** Backdrop filter quality sent to viz. 1 is full resolution, lower reads a smaller copy. */
++    static final float BLUR_QUALITY = 0.5f;
++
++    /** Alpha of the tint drawn over the blur. The tint color is the bar's own color. */
++    static final int TINT_ALPHA = 0x66;
++
++    /** The collapsed shape must be this far along before the backdrop shows. */
++    static final float SHOW_MIN_PROGRESS = 0.9f;
++
++    /**
++     * The bottom controls must be this far scrolled off before the backdrop shows. The backdrop
++     * moves with the controls, while the Java bar stops short of the full scroll, so the two only
++     * line up at the very end.
++     */
++    static final float SHOW_MIN_OFFSET_FRACTION = 0.95f;
++
++    /** What the compositor is asked to draw. Positions are px, with the controls fully shown. */
++    public static final class State {
++        public final boolean visible;
++        public final float left;
++        public final float top;
++        public final float width;
++        public final float height;
++        public final float cornerRadius;
++        public final float blurSigma;
++        public final float blurQuality;
++        public final @ColorInt int tint;
++
++        State(
++                boolean visible,
++                float left,
++                float top,
++                float width,
++                float height,
++                float cornerRadius,
++                float blurSigma,
++                float blurQuality,
++                @ColorInt int tint) {
++            this.visible = visible;
++            this.left = left;
++            this.top = top;
++            this.width = width;
++            this.height = height;
++            this.cornerRadius = cornerRadius;
++            this.blurSigma = blurSigma;
++            this.blurQuality = blurQuality;
++            this.tint = tint;
++        }
++
++        @Override
++        public boolean equals(Object other) {
++            if (this == other) return true;
++            if (!(other instanceof State that)) return false;
++            return visible == that.visible
++                    && left == that.left
++                    && top == that.top
++                    && width == that.width
++                    && height == that.height
++                    && cornerRadius == that.cornerRadius
++                    && blurSigma == that.blurSigma
++                    && blurQuality == that.blurQuality
++                    && tint == that.tint;
++        }
++
++        @Override
++        public int hashCode() {
++            return Objects.hash(
++                    visible, left, top, width, height, cornerRadius, blurSigma, blurQuality, tint);
++        }
++    }
++
++    /** Nothing is drawn. */
++    public static final State HIDDEN = new State(false, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0);
++
++    private BareCollapsedBarBackdrop() {}
++
++    /**
++     * Whether the bar is collapsed far enough for the fixed rect to match it.
++     *
++     * @param progress The collapsed shape, from 0 (full bar) to 1 (collapsed).
++     * @param offset How far the bottom controls are scrolled off, in px.
++     * @param span The distance the bottom controls scroll to be fully off, in px.
++     */
++    static boolean shouldShow(float progress, int offset, int span) {
++        if (span <= 0) return false;
++        if (!(progress >= SHOW_MIN_PROGRESS)) return false;
++        return offset >= SHOW_MIN_OFFSET_FRACTION * span;
++    }
++
++    /**
++     * The state for a collapsed bar.
++     *
++     * @param finalLeft Left edge of the collapsed bar when the controls are fully scrolled off.
++     * @param finalTop Top edge of the collapsed bar when the controls are fully scrolled off.
++     * @param width Width of the collapsed bar.
++     * @param height Height of the collapsed bar.
++     * @param span The distance the bottom controls scroll to be fully off. The compositor moves the
++     *     layer by up to this much, so the layer starts that far above the final top.
++     * @param density Display density, to turn the dp blur into px.
++     * @param barColor The bar's own color. The tint is this color at {@link #TINT_ALPHA}.
++     */
++    static State forCollapsedBar(
++            float finalLeft,
++            float finalTop,
++            float width,
++            float height,
++            int span,
++            float density,
++            @ColorInt int barColor) {
++        if (width <= 0f || height <= 0f) return HIDDEN;
++        return new State(
++                true,
++                finalLeft,
++                finalTop - span,
++                width,
++                height,
++                height / 2f,
++                BLUR_SIGMA_DP * density,
++                BLUR_QUALITY,
++                tint(barColor));
++    }
++
++    static @ColorInt int tint(@ColorInt int barColor) {
++        return ColorUtils.setAlphaComponent(barColor, TINT_ALPHA);
++    }
++}
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdropTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdropTest.java
+new file mode 100644
+index 0000000..f8fdba5
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareCollapsedBarBackdropTest.java
+@@ -0,0 +1,114 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.toolbar;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNotEquals;
++import static org.junit.Assert.assertSame;
++import static org.junit.Assert.assertTrue;
++
++import android.graphics.Color;
++
++import org.junit.Test;
++import org.junit.runner.RunWith;
++
++import org.chromium.base.test.BaseRobolectricTestRunner;
++
++/** Unit tests for {@link BareCollapsedBarBackdrop}. */
++@RunWith(BaseRobolectricTestRunner.class)
++public class BareCollapsedBarBackdropTest {
++    private static final int SPAN = 100;
++
++    @Test
++    public void hiddenIsNotVisible() {
++        assertFalse(BareCollapsedBarBackdrop.HIDDEN.visible);
++    }
++
++    @Test
++    public void showsOnlyWhenCollapsedAndScrolledOff() {
++        assertTrue(BareCollapsedBarBackdrop.shouldShow(1f, SPAN, SPAN));
++        assertTrue(BareCollapsedBarBackdrop.shouldShow(0.9f, 96, SPAN));
++    }
++
++    @Test
++    public void hiddenWhileTheBarIsStillMoving() {
++        assertFalse(BareCollapsedBarBackdrop.shouldShow(0f, 0, SPAN));
++        assertFalse(BareCollapsedBarBackdrop.shouldShow(0.5f, SPAN, SPAN));
++        // Collapsed in shape, but the controls are still scrolling off.
++        assertFalse(BareCollapsedBarBackdrop.shouldShow(1f, 94, SPAN));
++    }
++
++    @Test
++    public void hiddenWithoutASpan() {
++        assertFalse(BareCollapsedBarBackdrop.shouldShow(1f, 0, 0));
++        assertFalse(BareCollapsedBarBackdrop.shouldShow(1f, 10, -5));
++    }
++
++    @Test
++    public void hiddenForNaNProgress() {
++        assertFalse(BareCollapsedBarBackdrop.shouldShow(Float.NaN, SPAN, SPAN));
++    }
++
++    @Test
++    public void forCollapsedBarStartsOneSpanAboveTheFinalRect() {
++        BareCollapsedBarBackdrop.State state =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        40f, 900f, 300f, 48f, SPAN, 2f, Color.WHITE);
++        assertTrue(state.visible);
++        assertEquals(40f, state.left, 0f);
++        assertEquals(800f, state.top, 0f);
++        assertEquals(300f, state.width, 0f);
++        assertEquals(48f, state.height, 0f);
++        assertEquals(24f, state.cornerRadius, 0f);
++    }
++
++    @Test
++    public void forCollapsedBarScalesTheBlurWithDensity() {
++        BareCollapsedBarBackdrop.State state =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        0f, 500f, 300f, 48f, SPAN, 2.5f, Color.WHITE);
++        assertEquals(BareCollapsedBarBackdrop.BLUR_SIGMA_DP * 2.5f, state.blurSigma, 0f);
++        assertEquals(BareCollapsedBarBackdrop.BLUR_QUALITY, state.blurQuality, 0f);
++    }
++
++    @Test
++    public void tintKeepsTheBarColorAtALowAlpha() {
++        int tint = BareCollapsedBarBackdrop.tint(Color.rgb(0x12, 0x34, 0x56));
++        assertEquals(BareCollapsedBarBackdrop.TINT_ALPHA, Color.alpha(tint));
++        assertEquals(0x12, Color.red(tint));
++        assertEquals(0x34, Color.green(tint));
++        assertEquals(0x56, Color.blue(tint));
++    }
++
++    @Test
++    public void emptyRectIsHidden() {
++        assertSame(
++                BareCollapsedBarBackdrop.HIDDEN,
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        0f, 500f, 0f, 48f, SPAN, 2f, Color.WHITE));
++        assertSame(
++                BareCollapsedBarBackdrop.HIDDEN,
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        0f, 500f, 300f, 0f, SPAN, 2f, Color.WHITE));
++    }
++
++    @Test
++    public void statesCompareByValue() {
++        BareCollapsedBarBackdrop.State a =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        1f, 500f, 300f, 48f, SPAN, 2f, Color.WHITE);
++        BareCollapsedBarBackdrop.State b =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        1f, 500f, 300f, 48f, SPAN, 2f, Color.WHITE);
++        BareCollapsedBarBackdrop.State moved =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        2f, 500f, 300f, 48f, SPAN, 2f, Color.WHITE);
++        assertEquals(a, b);
++        assertEquals(a.hashCode(), b.hashCode());
++        assertNotEquals(a, moved);
++        assertNotEquals(a, BareCollapsedBarBackdrop.HIDDEN);
++    }
++}
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+index b2288f4..465ba74 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -58,6 +58,7 @@ import org.chromium.ui.KeyboardVisibilityDelegate;
+ import org.chromium.ui.KeyboardVisibilityDelegate.KeyboardVisibilityListener;
+ 
+ import java.util.function.BooleanSupplier;
++import java.util.function.Consumer;
+ 
+ /**
+  * Shrinks the bottom address bar to a centered pill while the page scrolls. The default setting
+@@ -150,6 +151,8 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private @Nullable View mTapCatcher;
+     private @Nullable View mAppBarOverlay;
+     private @Nullable BottomControlsCoordinator mAppBar;
++    private @Nullable Consumer<BareCollapsedBarBackdrop.State> mBackdropSink;
++    private BareCollapsedBarBackdrop.State mBackdrop = BareCollapsedBarBackdrop.HIDDEN;
+ 
+     private final ViewOutlineProvider mOutlineProvider =
+             new ViewOutlineProvider() {
+@@ -549,6 +552,68 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         setLiveView(progress > 0f);
+         // The captured bitmap is already suppressed. Keep the live view up or the bar disappears.
+         showLiveToolbar(progress);
++        syncBackdrop(progress, targetLeft, pillWidth);
++    }
++
++    /**
++     * Where the compositor draws the frosted backdrop. Without a sink the backdrop is never shown,
++     * and the bar keeps its own background.
++     */
++    public void setBackdropSink(@Nullable Consumer<BareCollapsedBarBackdrop.State> sink) {
++        if (sink == null) publishBackdrop(BareCollapsedBarBackdrop.HIDDEN);
++        mBackdropSink = sink;
++        if (sink != null && mApplied) refresh();
++    }
++
++    /**
++     * Shows the backdrop at the collapsed bar's final rect once the bar has reached it. The rect
++     * is in compositor coordinates with the bottom controls fully shown, since the compositor
++     * moves it with the controls.
++     */
++    private void syncBackdrop(float progress, int targetLeft, int barWidth) {
++        if (!BareCollapsedBarBackdrop.BARE_COLLAPSED_BAR_BACKDROP_BLUR) return;
++        int span = mSizer.getBottomControlsHeight() - mSizer.getBottomControlsMinHeight();
++        if (mBackdropSink == null
++                || !BareCollapsedBarBackdrop.shouldShow(
++                        progress, mSizer.getBottomControlOffset(), span)) {
++            publishBackdrop(BareCollapsedBarBackdrop.HIDDEN);
++            return;
++        }
++        View container = mControlContainer.getView();
++        // Where the toolbar will rest once parked at the end of its travel.
++        float parkShift =
++                restTranslation() + Math.max(0, parkTravel()) - container.getTranslationY();
++        int[] toolbarAt = new int[2];
++        mToolbar.getLocationInWindow(toolbarAt);
++        int[] contentAt = new int[2];
++        View content = mToolbar.getRootView().findViewById(android.R.id.content);
++        if (content != null) content.getLocationInWindow(contentAt);
++        float finalLeft = toolbarAt[0] - contentAt[0] + targetLeft;
++        float finalTop =
++                toolbarAt[1] - contentAt[1] + parkShift + (originCenterY() - mPillHeightPx / 2f);
++        int barColor = Color.WHITE;
++        if (mToolbar instanceof ToolbarPhone phone) {
++            barColor = phone.getBackgroundDrawable().getColor();
++        }
++        publishBackdrop(
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        finalLeft,
++                        finalTop,
++                        barWidth,
++                        mPillHeightPx,
++                        span,
++                        mToolbar.getResources().getDisplayMetrics().density,
++                        barColor));
++    }
++
++    private void publishBackdrop(BareCollapsedBarBackdrop.State state) {
++        if (state.equals(mBackdrop)) return;
++        mBackdrop = state;
++        if (mToolbar instanceof ToolbarPhone phone) {
++            phone.setCollapsedBarBackdropActive(state.visible);
++        }
++        Consumer<BareCollapsedBarBackdrop.State> sink = mBackdropSink;
++        if (sink != null) sink.accept(state);
+     }
+ 
+     private Runnable mShowLiveToolbar;
+@@ -885,6 +950,7 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         setLiveView(false);
+         placeOrigin(0f, 0, 0);
+         fadeEdges(0f);
++        publishBackdrop(BareCollapsedBarBackdrop.HIDDEN);
+         if (!yieldLocationBar) {
+             if (mStacker.isLayerVisible(LayerType.BOTTOM_TOOLBAR)) {
+                 mControlContainer.getView().setTranslationY(restTranslation());
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+index a1a7598..893e2bb 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+@@ -233,6 +233,12 @@ public class ToolbarPhone extends ToolbarLayout
+     /** The collapsed bar draws its own edge. The field background stays off then. */
+     private boolean mCollapsedBarHidesFieldBackground;
+ 
++    /**
++     * The compositor draws a blurred backdrop behind the collapsed bar. The bar then draws no
++     * background of its own, so the page shows through the blur.
++     */
++    private boolean mCollapsedBarBackdropActive;
++
+     /** The collapsed bar translates the domain. The toolbar outline is the clip. */
+     private boolean mCollapsedBarOpensLocationBarClip;
+ 
+@@ -1278,9 +1284,9 @@ public class ToolbarPhone extends ToolbarLayout
+             // Update to compensate for orientation changes.
+             mToolbarBackground.setBounds(0, 0, getWidth(), getHeight());
+             if (!ChromeFeatureList.sToolbarPhoneAnimationRefactor.isEnabled()) {
+-                mToolbarBackground.draw(canvas);
++                if (!mCollapsedBarBackdropActive) mToolbarBackground.draw(canvas);
+             } else {
+-                mToolbarBackground.setAlpha(255);
++                mToolbarBackground.setAlpha(mCollapsedBarBackdropActive ? 0 : 255);
+             }
+         } else if (ChromeFeatureList.sToolbarPhoneAnimationRefactor.isEnabled()) {
+             // TODO(crbug.com/425817689): Move the flag-guarded setAlpha calls outside of the draw
+@@ -2305,6 +2311,19 @@ public class ToolbarPhone extends ToolbarLayout
+                 && !mCollapsedBarHidesFieldBackground;
+     }
+ 
++    /**
++     * Stops the toolbar drawing its own background while the compositor draws a backdrop behind
++     * the collapsed bar.
++     */
++    public void setCollapsedBarBackdropActive(boolean active) {
++        if (mCollapsedBarBackdropActive == active) return;
++        mCollapsedBarBackdropActive = active;
++        if (ChromeFeatureList.sToolbarPhoneAnimationRefactor.isEnabled()) {
++            mToolbarBackground.setAlpha(active ? 0 : 255);
++        }
++        invalidate();
++    }
++
+     /** Hides the address-field background while the collapsed bar is showing. */
+     public void setCollapsedBarHidesFieldBackground(boolean hide) {
+         if (mCollapsedBarHidesFieldBackground == hide) return;
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarCoordinator.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarCoordinator.java
+index c119517..cdc7708 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarCoordinator.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarCoordinator.java
+@@ -58,6 +58,7 @@ import org.chromium.chrome.browser.tab.TabObscuringHandler;
+ import org.chromium.chrome.browser.tabmodel.IncognitoStateProvider;
+ import org.chromium.chrome.browser.theme.ThemeColorProvider;
+ import org.chromium.chrome.browser.theme.ToolbarThemeColorProvider;
++import org.chromium.chrome.browser.toolbar.BareCollapsedBarBackdrop;
+ import org.chromium.chrome.browser.toolbar.ControlContainer;
+ import org.chromium.chrome.browser.toolbar.R;
+ import org.chromium.chrome.browser.toolbar.ToolbarDataProvider;
+@@ -1339,6 +1340,17 @@ public class TopToolbarCoordinator implements Toolbar, TopControlLayer {
+         }
+     }
+ 
++    /**
++     * Shows or hides the compositor backdrop behind the collapsed bottom bar.
++     *
++     * @param state What to draw, or {@link BareCollapsedBarBackdrop#HIDDEN}.
++     */
++    public void setBareCollapsedBarBackdrop(BareCollapsedBarBackdrop.State state) {
++        if (mOverlayCoordinator != null) {
++            mOverlayCoordinator.setBareCollapsedBarBackdrop(state);
++        }
++    }
++
+     void setOverlayCoordinatorForTesting(TopToolbarOverlayCoordinator overlayCoordinator) {
+         mOverlayCoordinator = overlayCoordinator;
+     }
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarOverlayCoordinator.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarOverlayCoordinator.java
+index 3517f14..317bee4 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarOverlayCoordinator.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarOverlayCoordinator.java
+@@ -21,6 +21,7 @@ import org.chromium.chrome.browser.layouts.SceneOverlay;
+ import org.chromium.chrome.browser.layouts.scene_layer.SceneOverlayLayer;
+ import org.chromium.chrome.browser.tab.Tab;
+ import org.chromium.chrome.browser.theme.ToolbarThemeColorProvider;
++import org.chromium.chrome.browser.toolbar.BareCollapsedBarBackdrop;
+ import org.chromium.chrome.browser.toolbar.R;
+ import org.chromium.chrome.browser.toolbar.ToolbarProgressBar;
+ import org.chromium.components.browser_ui.widget.ClipDrawableProgressBar;
+@@ -133,6 +134,11 @@ public class TopToolbarOverlayCoordinator implements SceneOverlay {
+         mMediator.updateOffsetTag(offsetTagInfo);
+     }
+ 
++    /** Shows or hides the compositor backdrop behind the collapsed bottom bar. */
++    public void setBareCollapsedBarBackdrop(BareCollapsedBarBackdrop.State state) {
++        mSceneLayer.setBareCollapsedBarBackdrop(state);
++    }
++
+     /**
+      * @param anonymize Whether the URL should be hidden when the layer is rendered.
+      */
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java
+index 862e5ac..79c350c 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java
+@@ -12,6 +12,7 @@ import org.chromium.build.annotations.Nullable;
+ import org.chromium.cc.input.OffsetTag;
+ import org.chromium.chrome.browser.layouts.scene_layer.SceneLayer;
+ import org.chromium.chrome.browser.layouts.scene_layer.SceneOverlayLayer;
++import org.chromium.chrome.browser.toolbar.BareCollapsedBarBackdrop;
+ import org.chromium.components.browser_ui.widget.ClipDrawableProgressBar.DrawingInfo;
+ import org.chromium.ui.modelutil.PropertyKey;
+ import org.chromium.ui.modelutil.PropertyModel;
+@@ -29,6 +30,9 @@ public class TopToolbarSceneLayer extends SceneOverlayLayer {
+     /** A means of accessing a {@link ResourceManager} for textures. */
+     private final Supplier<ResourceManager> mResourceManagerSupplier;
+ 
++    /** The last collapsed bar backdrop, kept for when native is created after it is set. */
++    private BareCollapsedBarBackdrop.State mCollapsedBarBackdrop = BareCollapsedBarBackdrop.HIDDEN;
++
+     /** A simple view binder that pushes the whole model to the view updater. */
+     public static void bind(
+             PropertyModel model, TopToolbarSceneLayer view, @Nullable PropertyKey key) {
+@@ -85,6 +89,29 @@ public class TopToolbarSceneLayer extends SceneOverlayLayer {
+                         progressInfo.visible);
+     }
+ 
++    /** Shows, moves or hides the compositor backdrop behind the collapsed bottom bar. */
++    void setBareCollapsedBarBackdrop(BareCollapsedBarBackdrop.State state) {
++        mCollapsedBarBackdrop = state;
++        pushCollapsedBarBackdrop();
++    }
++
++    private void pushCollapsedBarBackdrop() {
++        if (mNativePtr == 0) return;
++        BareCollapsedBarBackdrop.State state = mCollapsedBarBackdrop;
++        TopToolbarSceneLayerJni.get()
++                .updateCollapsedBarBackdrop(
++                        mNativePtr,
++                        state.visible,
++                        state.left,
++                        state.top,
++                        state.width,
++                        state.height,
++                        state.cornerRadius,
++                        state.blurSigma,
++                        state.blurQuality,
++                        state.tint);
++    }
++
+     @Override
+     public void setContentTree(SceneLayer contentTree) {
+         TopToolbarSceneLayerJni.get().setContentTree(mNativePtr, contentTree);
+@@ -94,6 +121,7 @@ public class TopToolbarSceneLayer extends SceneOverlayLayer {
+     protected void initializeNative() {
+         if (mNativePtr == 0) {
+             mNativePtr = TopToolbarSceneLayerJni.get().init(this);
++            if (mCollapsedBarBackdrop.visible) pushCollapsedBarBackdrop();
+         }
+         assert mNativePtr != 0;
+     }
+@@ -125,6 +153,18 @@ public class TopToolbarSceneLayer extends SceneOverlayLayer {
+                 boolean anonymize,
+                 @Nullable OffsetTag offsetTag);
+ 
++        void updateCollapsedBarBackdrop(
++                long nativeTopToolbarSceneLayer,
++                boolean visible,
++                float left,
++                float top,
++                float width,
++                float height,
++                float cornerRadius,
++                float blurSigma,
++                float blurQuality,
++                int tintColor);
++
+         void updateProgressBar(
+                 long nativeTopToolbarSceneLayer,
+                 int progressBarX,
