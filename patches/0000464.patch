@@ -1,0 +1,770 @@
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+old mode 100644
+new mode 100755
+index 21df5be0ca..e6374217fb
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -7,7 +7,15 @@ package org.chromium.chrome.browser.toolbar;
+ import android.content.Context;
+ import android.content.SharedPreferences;
+ import android.content.SharedPreferences.OnSharedPreferenceChangeListener;
++import android.content.res.TypedArray;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.ColorFilter;
+ import android.graphics.Outline;
++import android.graphics.Paint;
++import android.graphics.PixelFormat;
++import android.graphics.drawable.Drawable;
++import android.text.TextUtils.TruncateAt;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.view.ViewOutlineProvider;
+@@ -36,6 +44,7 @@ import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+ import org.chromium.chrome.browser.toolbar.bottom.BottomControlsCoordinator;
+ import org.chromium.chrome.browser.toolbar.settings.AddressBarPreference;
+ import org.chromium.chrome.browser.toolbar.top.ToolbarControlContainer;
++import org.chromium.chrome.browser.toolbar.top.ToolbarPhone;
+ import org.chromium.ui.KeyboardVisibilityDelegate;
+ import org.chromium.ui.KeyboardVisibilityDelegate.KeyboardVisibilityListener;
+ 
+@@ -58,6 +67,37 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     /** Fraction of the scroll-off distance that does not change the bar's shape yet. */
+     static final float SHAPE_DEAD_BAND = 0.15f;
+ 
++    /** Elevation added while the bar is collapsed, in dp. Matches the edit row. */
++    static final float RELIEF_ELEVATION_DP = 2f;
++
++    /** Theme ink mixed to this alpha for the collapsed-bar hairline. */
++    static final int HAIRLINE_ALPHA = 0x33;
++
++    /** Ambient shadow alpha. The spot falls off the bottom of the screen, so it stays off. */
++    private static final int SHADOW_ALPHA = 0x28;
++
++    /**
++     * Location-bar actions and extension slots that sit inside the collapsed clip. Faded while
++     * the bar is collapsed, then put back exactly.
++     */
++    static final int[] ACTION_SLOT_IDS =
++            new int[] {
++                org.chromium.chrome.browser.omnibox.R.id.mic_button,
++                org.chromium.chrome.browser.omnibox.R.id.delete_button,
++                org.chromium.chrome.browser.omnibox.R.id.lens_camera_button,
++                org.chromium.chrome.browser.omnibox.R.id.bookmark_button,
++                org.chromium.chrome.browser.omnibox.R.id.zoom_button,
++                org.chromium.chrome.browser.omnibox.R.id.install_button,
++                org.chromium.chrome.browser.omnibox.R.id.bare_share_button,
++                org.chromium.chrome.browser.omnibox.R.id.bare_copy_button,
++                org.chromium.chrome.browser.omnibox.R.id.bare_paste_button,
++                org.chromium.chrome.browser.omnibox.R.id.omnibox_chip_container,
++                org.chromium.chrome.browser.omnibox.R.id.location_bar_site_settings_button,
++                R.id.optional_button,
++                R.id.extensions_toolbar_container,
++                R.id.location_bar_background_view,
++            };
++
+     private static final int FAVICON_ID =
+             org.chromium.chrome.browser.omnibox.R.id.location_bar_site_favicon;
+     private static final int LOCK_ID =
+@@ -84,7 +124,6 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private final int mTouchHeightPx;
+     private final int mMinWidthPx;
+     private final int mMaxWidthPx;
+-    private final int mLockPadPx;
+     private final int mSideMarginPx;
+ 
+     private final @Nullable View mHomeButton;
+@@ -145,6 +184,16 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private int mOutlineRight;
+     private int mOutlineBottom;
+     private float mOutlineRadius;
++    private final Hairline mHairline = new Hairline();
++    private final Relief mRelief = new Relief();
++    private final UrlFit mUrlFit = new UrlFit();
++    private final float[] mSlotAlpha = new float[ACTION_SLOT_IDS.length];
++    private final int[] mSlotVisibility = new int[ACTION_SLOT_IDS.length];
++    private final boolean[] mSlotKnown = new boolean[ACTION_SLOT_IDS.length];
++    private boolean mSlotsSaved;
++    private boolean mUrlRefitPosted;
++    private int mReliefInk;
++    private boolean mReliefInkReady;
+ 
+     public BareFloatingPillController(
+             Context context,
+@@ -189,8 +238,6 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+                 context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_min_width);
+         mMaxWidthPx =
+                 context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_max_width);
+-        mLockPadPx =
+-                context.getResources().getDimensionPixelSize(R.dimen.bare_floating_pill_lock_pad);
+         mSideMarginPx =
+                 context.getResources()
+                         .getDimensionPixelSize(R.dimen.bare_floating_pill_side_margin);
+@@ -374,7 +421,21 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         int clipTop = Math.round(pillTop * progress);
+         if (progress <= 0f) {
+             mToolbar.setClipToOutline(false);
++            syncFieldBackground(false);
++            applyRelief(mToolbar, reliefParent(), reliefContainer(), 0f, 1f, mReliefInk, mHairline,
++                    mRelief);
+         } else {
++            ensureReliefInk();
++            // Save the resting outline before this frame replaces it.
++            applyRelief(
++                    mToolbar,
++                    reliefParent(),
++                    reliefContainer(),
++                    progress,
++                    mToolbar.getResources().getDisplayMetrics().density,
++                    mReliefInk,
++                    mHairline,
++                    mRelief);
+             mOutlineLeft = left;
+             mOutlineTop = clipTop;
+             mOutlineRight = left + visibleWidth;
+@@ -383,6 +444,8 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+             mToolbar.setOutlineProvider(mOutlineProvider);
+             mToolbar.setClipToOutline(true);
+             mToolbar.invalidateOutline();
++            mHairline.invalidateSelf();
++            syncFieldBackground(true);
+         }
+         seatAboveNavigation(clipTop, visibleHeight, progress);
+ 
+@@ -459,66 +522,34 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         View status = findNamed(location, "StatusView");
+         zeroShift(location.findViewById(FAVICON_ID));
+         zeroShift(location.findViewById(LOCK_ID));
++        if (status != null) applyStatus(status, progress);
++        syncActionSlots(location, progress);
+         if (progress <= 0f || url == null || url.getWidth() == 0) {
+-            if (status != null) zeroShift(status);
+-            if (url != null && url.getTranslationX() != 0f) url.setTranslationX(0f);
++            if (url != null) {
++                fitUrl(url, 0f, 0, mUrlFit);
++                if (url.getTranslationX() != 0f) url.setTranslationX(0f);
++            }
+             setOriginClipping(location, false);
+             return;
+         }
+-        float[] bounds = originIconBounds(location);
+-        float textWidth = measureOrigin(location);
+-        if (textWidth < 1f) textWidth = url.getWidth();
+-        float dxUrl = 0f;
+-        float dxIcon = 0f;
+-        float dyIcon = 0f;
+-        if (bounds != null && status != null) {
+-            float groupWidth = bounds[2] - bounds[0];
+-            float gap = iconGap(groupWidth);
+-            float clipCenter = clipLeft + clipWidth / 2f;
+-            float textLeft = clipCenter - textWidth / 2f + (groupWidth + gap) / 2f;
+-            float iconLeft = textLeft - gap - groupWidth;
+-            float textStart = layoutX(url) + url.getCompoundPaddingStart() - url.getScrollX();
+-            dxUrl = (textLeft - textStart) * progress;
+-            dxIcon = (iconLeft - bounds[0]) * progress;
+-            float iconCenterY = (bounds[1] + bounds[3]) / 2f;
+-            float urlCenterY = layoutY(url) + url.getHeight() / 2f;
+-            dyIcon = (urlCenterY - iconCenterY) * progress;
+-        }
+-        if (status != null) {
+-            if (status.getTranslationX() != dxIcon) status.setTranslationX(dxIcon);
+-            if (status.getTranslationY() != dyIcon) status.setTranslationY(dyIcon);
+-        }
++        int textWidth = measureOrigin(location);
++        if (textWidth < 1) textWidth = url.getWidth();
++        boolean refit = fitUrl(url, progress, textWidth, mUrlFit);
++        float textLeft = clipLeft + (clipWidth - textWidth) / 2f;
++        float textStart = layoutX(url) + url.getCompoundPaddingStart() - url.getScrollX();
++        float dxUrl = (textLeft - textStart) * progress;
+         if (url.getTranslationX() != dxUrl) url.setTranslationX(dxUrl);
+-        setOriginClipping(location, bounds != null);
+-    }
+-
+-    /** Lock and site-icon bounds in toolbar coordinates, or null when neither is drawn. */
+-    private @Nullable float[] originIconBounds(View location) {
+-        float left = Float.POSITIVE_INFINITY;
+-        float top = Float.POSITIVE_INFINITY;
+-        float right = Float.NEGATIVE_INFINITY;
+-        float bottom = Float.NEGATIVE_INFINITY;
+-        boolean any = false;
+-        for (int id : new int[] {FAVICON_ID, LOCK_ID}) {
+-            View icon = location.findViewById(id);
+-            if (!isDrawnIcon(icon)) continue;
+-            any = true;
+-            float x = layoutX(icon);
+-            float y = layoutY(icon);
+-            if (x < left) left = x;
+-            if (y < top) top = y;
+-            if (x + icon.getWidth() > right) right = x + icon.getWidth();
+-            if (y + icon.getHeight() > bottom) bottom = y + icon.getHeight();
+-        }
+-        if (!any) return null;
+-        return new float[] {left, top, right, bottom};
+-    }
+-
+-    private static boolean isDrawnIcon(@Nullable View view) {
+-        return view != null
+-                && view.getVisibility() == View.VISIBLE
+-                && view.getWidth() > 0
+-                && view.getHeight() > 0;
++        // The domain is wider than the laid-out field on the minimal bar. Let it draw out to
++        // the collapsed clip, which is sized from the measured text.
++        setOriginClipping(location, true);
++        if (refit && !mUrlRefitPosted) {
++            mUrlRefitPosted = true;
++            mToolbar.post(
++                    () -> {
++                        mUrlRefitPosted = false;
++                        if (!mDestroyed && mApplied) apply(mProgress);
++                    });
++        }
+     }
+ 
+     private static void zeroShift(@Nullable View view) {
+@@ -555,20 +586,6 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         return at[0] - translation - toolbarAt[0];
+     }
+ 
+-    private float layoutY(View target) {
+-        int[] toolbarAt = new int[2];
+-        int[] at = new int[2];
+-        mToolbar.getLocationInWindow(toolbarAt);
+-        target.getLocationInWindow(at);
+-        float translation = 0f;
+-        View view = target;
+-        while (view != null && view != mToolbar) {
+-            translation += view.getTranslationY();
+-            view = view.getParent() instanceof View parent ? parent : null;
+-        }
+-        return at[1] - translation - toolbarAt[1];
+-    }
+-
+     private static @Nullable View findNamed(View view, String className) {
+         if (view.getClass().getSimpleName().contains(className)) return view;
+         if (view instanceof ViewGroup group) {
+@@ -658,27 +675,11 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         return null;
+     }
+ 
+-    private float iconGap(float groupWidth) {
+-        return Math.max(mPillHeightPx / 5f, (mLockPadPx - groupWidth) / 2f);
+-    }
+-
+     private int pillWidth(int toolbarWidth) {
+         View location = mLocationBar.getContainerView();
+         int text = measureOrigin(location);
+-        int pad = mPillHeightPx;
+-        float[] bounds = originIconBounds(location);
+-        if (bounds != null) {
+-            float group = bounds[2] - bounds[0];
+-            int needed = Math.round(group + iconGap(group)) + mPillHeightPx;
+-            if (needed > pad) pad = needed;
+-        } else if (mLockPadPx > pad) {
+-            pad = mLockPadPx;
+-        }
+-        int width = text + pad;
+-        int max = Math.min(mMaxWidthPx, Math.max(mMinWidthPx, toolbarWidth - mSideMarginPx));
+-        if (width < mMinWidthPx) width = mMinWidthPx;
+-        if (width > max) width = max;
+-        return width;
++        return collapsedWidth(
++                text, mPillHeightPx, mMinWidthPx, mMaxWidthPx, toolbarWidth, mSideMarginPx);
+     }
+ 
+     private void placeProgressLine(
+@@ -789,6 +790,10 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         mApplied = false;
+         mProgress = 0f;
+         mToolbar.setClipToOutline(false);
++        syncFieldBackground(false);
++        applyRelief(
++                mToolbar, reliefParent(), reliefContainer(), 0f, 1f, mReliefInk, mHairline,
++                mRelief);
+         setAlpha(mHomeButton, 1f);
+         setAlpha(mBackButton, 1f);
+         setAlpha(mToolbarButtons, 1f);
+@@ -857,4 +862,304 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+     private static void setAlpha(@Nullable View view, float alpha) {
+         if (view != null && view.getAlpha() != alpha) view.setAlpha(alpha);
+     }
++
++    /** Status-icon alpha. 1 at rest, 0 when the bar is fully collapsed. */
++    static float statusIconAlpha(float progress) {
++        if (!(progress > 0f)) return 1f;
++        if (progress >= 1f) return 0f;
++        return 1f - progress;
++    }
++
++    /**
++     * Collapsed width from the domain text plus padding. The status icon takes no width. Min and
++     * max stay the same rules as before.
++     */
++    static int collapsedWidth(
++            int textWidthPx,
++            int padPx,
++            int minWidthPx,
++            int maxWidthPx,
++            int toolbarWidthPx,
++            int sideMarginPx) {
++        int width = textWidthPx + padPx;
++        int limit = toolbarWidthPx - sideMarginPx;
++        if (limit < minWidthPx) limit = minWidthPx;
++        int max = maxWidthPx < limit ? maxWidthPx : limit;
++        if (width < minWidthPx) width = minWidthPx;
++        if (width > max) width = max;
++        return width;
++    }
++
++    /** Added elevation in px. 0 at rest, {@link #RELIEF_ELEVATION_DP} when fully collapsed. */
++    static float reliefElevationPx(float progress, float density) {
++        if (!(progress > 0f) || !(density > 0f)) return 0f;
++        float eased = progress > 1f ? 1f : progress;
++        return RELIEF_ELEVATION_DP * density * eased;
++    }
++
++    /** Hairline alpha. 0 at rest, {@link #HAIRLINE_ALPHA} when fully collapsed. */
++    static int hairlineAlpha(float progress) {
++        if (!(progress > 0f)) return 0;
++        if (progress >= 1f) return HAIRLINE_ALPHA;
++        return Math.round(HAIRLINE_ALPHA * progress);
++    }
++
++    /** textColorPrimary with the hairline alpha for this progress. */
++    static int hairlineColor(int textColorPrimary, float progress) {
++        int alpha = hairlineAlpha(progress);
++        return (textColorPrimary & 0x00FFFFFF) | (alpha << 24);
++    }
++
++    /** Action and extension slots hide while the bar is leaving rest. */
++    static boolean hideLocationActions(float progress) {
++        return progress > 0f;
++    }
++
++    /** Fades the status group in place. Translation is cleared so none is left at rest. */
++    static void applyStatus(View status, float progress) {
++        float alpha = statusIconAlpha(progress);
++        if (status.getAlpha() != alpha) status.setAlpha(alpha);
++        if (status.getTranslationX() != 0f) status.setTranslationX(0f);
++        if (status.getTranslationY() != 0f) status.setTranslationY(0f);
++    }
++
++    /**
++     * Fades a location-bar action. At rest the alpha and visibility passed in are put back.
++     * A view that was not visible stays that way.
++     */
++    static void applySlot(View view, float progress, float restAlpha, int restVisibility) {
++        if (hideLocationActions(progress)) {
++            float alpha = statusIconAlpha(progress);
++            if (view.getAlpha() != alpha) view.setAlpha(alpha);
++            if (view.getVisibility() == View.VISIBLE) view.setVisibility(View.INVISIBLE);
++            return;
++        }
++        if (view.getAlpha() != restAlpha) view.setAlpha(restAlpha);
++        if (view.getVisibility() != restVisibility) view.setVisibility(restVisibility);
++    }
++
++    /**
++     * Gives the domain the measured width and turns ellipsize off while collapsed. Restores the
++     * field at rest.
++     *
++     * @return true when the field's layout changed and a second pass should run.
++     */
++    static boolean fitUrl(TextView url, float progress, int textWidthPx, UrlFit fit) {
++        if (!hideLocationActions(progress)) {
++            if (!fit.saved) return false;
++            url.setEllipsize(fit.ellipsize);
++            url.setMinimumWidth(fit.minWidth);
++            url.setScrollX(fit.scrollX);
++            fit.saved = false;
++            return true;
++        }
++        boolean changed = false;
++        if (!fit.saved) {
++            fit.ellipsize = url.getEllipsize();
++            fit.minWidth = url.getMinimumWidth();
++            fit.scrollX = url.getScrollX();
++            fit.saved = true;
++            changed = true;
++        }
++        if (url.getEllipsize() != null) {
++            url.setEllipsize(null);
++            changed = true;
++        }
++        if (url.getScrollX() != 0) {
++            url.setScrollX(0);
++            changed = true;
++        }
++        int want = textWidthPx + url.getPaddingStart() + url.getPaddingEnd();
++        if (want < 1) want = 1;
++        if (url.getMinimumWidth() != want) {
++            url.setMinimumWidth(want);
++            changed = true;
++        }
++        return changed;
++    }
++
++    /** Resting elevation, outline, foreground and parent clipping for the collapsed-bar relief. */
++    static final class Relief {
++        boolean saved;
++        float elevation;
++        @Nullable ViewOutlineProvider outline;
++        @Nullable Drawable foreground;
++        int ambient;
++        int spot;
++        boolean parentClipSaved;
++        boolean parentClip;
++        @Nullable ViewGroup parent;
++        boolean containerClipSaved;
++        boolean containerClip;
++        @Nullable ViewGroup container;
++    }
++
++    /** Saved url-field ellipsize, minimum width and scroll, put back at rest. */
++    static final class UrlFit {
++        boolean saved;
++        int minWidth;
++        int scrollX;
++        @Nullable TruncateAt ellipsize;
++    }
++
++    static void applyRelief(
++            View toolbar,
++            @Nullable ViewGroup parent,
++            @Nullable ViewGroup container,
++            float progress,
++            float density,
++            int ink,
++            Drawable hairline,
++            Relief state) {
++        if (!hideLocationActions(progress)) {
++            restoreRelief(toolbar, state);
++            return;
++        }
++        if (!state.saved) {
++            state.elevation = toolbar.getElevation();
++            state.outline = toolbar.getOutlineProvider();
++            state.foreground = toolbar.getForeground();
++            state.ambient = toolbar.getOutlineAmbientShadowColor();
++            state.spot = toolbar.getOutlineSpotShadowColor();
++            state.saved = true;
++            if (parent != null) {
++                state.parent = parent;
++                state.parentClip = parent.getClipChildren();
++                state.parentClipSaved = true;
++            }
++            if (container != null && container != parent) {
++                state.container = container;
++                state.containerClip = container.getClipChildren();
++                state.containerClipSaved = true;
++            }
++        }
++        float next = state.elevation + reliefElevationPx(progress, density);
++        if (toolbar.getElevation() != next) toolbar.setElevation(next);
++        int soft = (ink & 0x00FFFFFF) | (SHADOW_ALPHA << 24);
++        toolbar.setOutlineAmbientShadowColor(soft);
++        toolbar.setOutlineSpotShadowColor(Color.TRANSPARENT);
++        if (toolbar.getForeground() != hairline) toolbar.setForeground(hairline);
++        if (state.parent != null) state.parent.setClipChildren(false);
++        if (state.container != null) state.container.setClipChildren(false);
++    }
++
++    private static void restoreRelief(View toolbar, Relief state) {
++        if (!state.saved) return;
++        toolbar.setElevation(state.elevation);
++        toolbar.setOutlineProvider(state.outline);
++        toolbar.setForeground(state.foreground);
++        toolbar.setOutlineAmbientShadowColor(state.ambient);
++        toolbar.setOutlineSpotShadowColor(state.spot);
++        if (state.parentClipSaved && state.parent != null) {
++            state.parent.setClipChildren(state.parentClip);
++        }
++        if (state.containerClipSaved && state.container != null) {
++            state.container.setClipChildren(state.containerClip);
++        }
++        state.saved = false;
++        state.parentClipSaved = false;
++        state.containerClipSaved = false;
++        state.parent = null;
++        state.container = null;
++    }
++
++    private void syncActionSlots(View location, float progress) {
++        if (!hideLocationActions(progress)) {
++            if (!mSlotsSaved) return;
++            for (int i = 0; i < ACTION_SLOT_IDS.length; i++) {
++                View view = findActionSlot(location, ACTION_SLOT_IDS[i]);
++                if (view == null) continue;
++                applySlot(view, 0f, mSlotAlpha[i], mSlotVisibility[i]);
++            }
++            mSlotsSaved = false;
++            for (int i = 0; i < mSlotKnown.length; i++) mSlotKnown[i] = false;
++            return;
++        }
++        for (int i = 0; i < ACTION_SLOT_IDS.length; i++) {
++            View view = findActionSlot(location, ACTION_SLOT_IDS[i]);
++            if (view == null) continue;
++            if (!mSlotKnown[i]) {
++                mSlotAlpha[i] = view.getAlpha();
++                mSlotVisibility[i] = view.getVisibility();
++                mSlotKnown[i] = true;
++            }
++            applySlot(view, progress, mSlotAlpha[i], mSlotVisibility[i]);
++        }
++        mSlotsSaved = true;
++    }
++
++    private @Nullable View findActionSlot(View location, int id) {
++        View found = location.findViewById(id);
++        if (found != null) return found;
++        return mToolbar.findViewById(id);
++    }
++
++    private void syncFieldBackground(boolean hide) {
++        if (mToolbar instanceof ToolbarPhone phone) {
++            phone.setCollapsedBarHidesFieldBackground(hide);
++        }
++    }
++
++    private @Nullable ViewGroup reliefParent() {
++        return mToolbar.getParent() instanceof ViewGroup parent ? parent : null;
++    }
++
++    private @Nullable ViewGroup reliefContainer() {
++        View container = mControlContainer.getView();
++        if (container == mToolbar) return null;
++        return container instanceof ViewGroup group ? group : null;
++    }
++
++    private void ensureReliefInk() {
++        if (mReliefInkReady) return;
++        mReliefInk = themeInk(mToolbar.getContext());
++        mReliefInkReady = true;
++    }
++
++    private static int themeInk(Context context) {
++        TypedArray ink =
++                context.obtainStyledAttributes(new int[] {android.R.attr.textColorPrimary});
++        int color = ink.getColor(0, 0xFF616161);
++        ink.recycle();
++        return color;
++    }
++
++    /** One-pixel stroke of the collapsed outline. Absent from the toolbar at rest. */
++    private final class Hairline extends Drawable {
++        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++        Hairline() {
++            mPaint.setStyle(Paint.Style.STROKE);
++            mPaint.setStrokeWidth(1f);
++        }
++
++        @Override
++        public void draw(Canvas canvas) {
++            int color = hairlineColor(mReliefInk, mProgress);
++            if ((color >>> 24) == 0) return;
++            mPaint.setColor(color);
++            float inset = 0.5f;
++            float radius = mOutlineRadius - inset;
++            if (radius < 0f) radius = 0f;
++            canvas.drawRoundRect(
++                    mOutlineLeft + inset,
++                    mOutlineTop + inset,
++                    mOutlineRight - inset,
++                    mOutlineBottom - inset,
++                    radius,
++                    radius,
++                    mPaint);
++        }
++
++        @Override
++        public void setAlpha(int alpha) {}
++
++        @Override
++        public void setColorFilter(@Nullable ColorFilter filter) {}
++
++        @Override
++        public int getOpacity() {
++            return PixelFormat.TRANSLUCENT;
++        }
++    }
+ }
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+old mode 100644
+new mode 100755
+index 9d6763d21c..7cd679574c
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+@@ -5,12 +5,24 @@
+ package org.chromium.chrome.browser.toolbar;
+ 
+ import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
+ import static org.junit.Assert.assertTrue;
+ 
++import android.app.Activity;
++import android.graphics.drawable.ColorDrawable;
++import android.text.TextUtils;
++import android.view.View;
++import android.widget.FrameLayout;
++import android.widget.TextView;
++
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
++import org.robolectric.Robolectric;
+ 
+ import org.chromium.base.test.BaseRobolectricTestRunner;
++import org.chromium.chrome.browser.toolbar.BareFloatingPillController.Relief;
++import org.chromium.chrome.browser.toolbar.BareFloatingPillController.UrlFit;
+ 
+ /** Unit tests for {@link BareFloatingPillController}. */
+ @RunWith(BaseRobolectricTestRunner.class)
+@@ -47,4 +59,118 @@ public class BareFloatingPillControllerTest {
+             last = shape;
+         }
+     }
++
++    @Test
++    public void testStatusFadesAndWidthIsTextPlusPad() {
++        assertEquals(1f, BareFloatingPillController.statusIconAlpha(0f), EPS);
++        assertEquals(1f, BareFloatingPillController.statusIconAlpha(-0.2f), EPS);
++        assertEquals(0.5f, BareFloatingPillController.statusIconAlpha(0.5f), EPS);
++        assertEquals(0f, BareFloatingPillController.statusIconAlpha(1f), EPS);
++        assertEquals(0f, BareFloatingPillController.statusIconAlpha(1.4f), EPS);
++        // text 100 + pad 32, under the max, over the min. No icon width is added.
++        assertEquals(
++                132,
++                BareFloatingPillController.collapsedWidth(100, 32, 96, 280, 400, 32));
++        assertEquals(96, BareFloatingPillController.collapsedWidth(10, 32, 96, 280, 400, 32));
++        assertEquals(280, BareFloatingPillController.collapsedWidth(400, 32, 96, 280, 800, 32));
++        // Toolbar width minus the side margin wins when it is tighter than the max.
++        assertEquals(200, BareFloatingPillController.collapsedWidth(400, 32, 96, 280, 232, 32));
++    }
++
++    @Test
++    public void testReliefAndHairlineFollowProgress() {
++        assertEquals(0f, BareFloatingPillController.reliefElevationPx(0f, 2.5f), EPS);
++        assertEquals(0f, BareFloatingPillController.reliefElevationPx(1f, 0f), EPS);
++        assertEquals(5f, BareFloatingPillController.reliefElevationPx(1f, 2.5f), EPS);
++        assertEquals(2.5f, BareFloatingPillController.reliefElevationPx(0.5f, 2.5f), EPS);
++        assertEquals(0, BareFloatingPillController.hairlineAlpha(0f));
++        assertEquals(0x33, BareFloatingPillController.hairlineAlpha(1f));
++        assertEquals(0x00112233, BareFloatingPillController.hairlineColor(0xFF112233, 0f));
++        assertEquals(0x33112233, BareFloatingPillController.hairlineColor(0xFF112233, 1f));
++        assertFalse(BareFloatingPillController.hideLocationActions(0f));
++        assertTrue(BareFloatingPillController.hideLocationActions(0.2f));
++    }
++
++    @Test
++    public void testCollapseRestoresStatusActionsTextAndRelief() {
++        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
++        FrameLayout parent = new FrameLayout(activity);
++        parent.setClipChildren(true);
++        FrameLayout toolbar = new FrameLayout(activity);
++        toolbar.setElevation(3f);
++        parent.addView(toolbar);
++
++        View status = new View(activity);
++        status.setAlpha(1f);
++        status.setVisibility(View.VISIBLE);
++        status.setTranslationX(4f);
++        status.setTranslationY(2f);
++
++        View action = new View(activity);
++        action.setAlpha(1f);
++        action.setVisibility(View.VISIBLE);
++        View hidden = new View(activity);
++        hidden.setAlpha(1f);
++        hidden.setVisibility(View.GONE);
++
++        TextView url = new TextView(activity);
++        url.setText("example.com");
++        url.setEllipsize(TextUtils.TruncateAt.END);
++        url.setPadding(4, 0, 6, 0);
++        url.setScrollX(12);
++        url.setMinimumWidth(8);
++        int text = (int) url.getPaint().measureText("example.com");
++
++        ColorDrawable hairline = new ColorDrawable(0x33000000);
++        Relief relief = new Relief();
++        float density = toolbar.getResources().getDisplayMetrics().density;
++
++        BareFloatingPillController.applyStatus(status, 1f);
++        assertEquals(0f, status.getAlpha(), EPS);
++        assertEquals(0f, status.getTranslationX(), EPS);
++        assertEquals(0f, status.getTranslationY(), EPS);
++        assertEquals(View.VISIBLE, status.getVisibility());
++
++        BareFloatingPillController.applySlot(action, 1f, 1f, View.VISIBLE);
++        assertEquals(0f, action.getAlpha(), EPS);
++        assertEquals(View.INVISIBLE, action.getVisibility());
++        BareFloatingPillController.applySlot(hidden, 1f, 1f, View.GONE);
++        assertEquals(View.GONE, hidden.getVisibility());
++
++        UrlFit fit = new UrlFit();
++        assertTrue(BareFloatingPillController.fitUrl(url, 1f, text, fit));
++        assertNull(url.getEllipsize());
++        assertEquals(0, url.getScrollX());
++        assertEquals(text + 10, url.getMinimumWidth());
++
++        BareFloatingPillController.applyRelief(
++                toolbar, parent, null, 1f, density, 0xFF222222, hairline, relief);
++        assertEquals(3f + 2f * density, toolbar.getElevation(), EPS);
++        assertEquals(hairline, toolbar.getForeground());
++        assertFalse(parent.getClipChildren());
++
++        BareFloatingPillController.applyStatus(status, 0f);
++        assertEquals(1f, status.getAlpha(), EPS);
++        assertEquals(0f, status.getTranslationX(), EPS);
++        assertEquals(View.VISIBLE, status.getVisibility());
++
++        BareFloatingPillController.applySlot(action, 0f, 1f, View.VISIBLE);
++        assertEquals(1f, action.getAlpha(), EPS);
++        assertEquals(View.VISIBLE, action.getVisibility());
++        BareFloatingPillController.applySlot(hidden, 0f, 1f, View.GONE);
++        assertEquals(1f, hidden.getAlpha(), EPS);
++        assertEquals(View.GONE, hidden.getVisibility());
++
++        assertTrue(BareFloatingPillController.fitUrl(url, 0f, text, fit));
++        assertEquals(TextUtils.TruncateAt.END, url.getEllipsize());
++        assertEquals(12, url.getScrollX());
++        assertEquals(8, url.getMinimumWidth());
++
++        BareFloatingPillController.applyRelief(
++                toolbar, parent, null, 0f, density, 0xFF222222, hairline, relief);
++        assertEquals(3f, toolbar.getElevation(), EPS);
++        assertNull(toolbar.getForeground());
++        assertTrue(parent.getClipChildren());
++        assertTrue(BareFloatingPillController.ACTION_SLOT_IDS.length >= 8);
++    }
+ }
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+index 4401ad4c32..d71448ce9e 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+@@ -230,6 +230,8 @@ public class ToolbarPhone extends ToolbarLayout
+     private View mActiveLocationBarBackgroundView;
+ 
+     protected boolean mForceDrawLocationBarBackground;
++    /** The collapsed bar draws its own edge. The field background stays off then. */
++    private boolean mCollapsedBarHidesFieldBackground;
+ 
+     /** The boundaries of the omnibox, without the NTP-specific offset applied. */
+     protected final Rect mLocationBarBackgroundBounds = new Rect();
+@@ -2291,7 +2293,15 @@ public class ToolbarPhone extends ToolbarLayout
+     private boolean shouldDrawLocationBarBackground() {
+         return (mLocationBar.getPhoneCoordinator().getAlpha() > 0
+                         || mForceDrawLocationBarBackground)
+-                && !mTextureCaptureMode;
++                && !mTextureCaptureMode
++                && !mCollapsedBarHidesFieldBackground;
++    }
++
++    /** Hides the address-field background while the collapsed bar is showing. */
++    public void setCollapsedBarHidesFieldBackground(boolean hide) {
++        if (mCollapsedBarHidesFieldBackground == hide) return;
++        mCollapsedBarHidesFieldBackground = hide;
++        invalidate();
+     }
+ 
+     @Override
