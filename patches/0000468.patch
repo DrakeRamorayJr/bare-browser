@@ -1,0 +1,15 @@
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java
+index 79c350c..305f4c1 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/TopToolbarSceneLayer.java
+@@ -121,7 +121,9 @@ public class TopToolbarSceneLayer extends SceneOverlayLayer {
+     protected void initializeNative() {
+         if (mNativePtr == 0) {
+             mNativePtr = TopToolbarSceneLayerJni.get().init(this);
+-            if (mCollapsedBarBackdrop.visible) pushCollapsedBarBackdrop();
++            if (mCollapsedBarBackdrop != null && mCollapsedBarBackdrop.visible) {
++                pushCollapsedBarBackdrop();
++            }
+         }
+         assert mNativePtr != 0;
+     }
