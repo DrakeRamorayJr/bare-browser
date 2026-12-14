@@ -1,0 +1,133 @@
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+index 465ba74..9a5ca17 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillController.java
+@@ -580,17 +580,25 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+             return;
+         }
+         View container = mControlContainer.getView();
+-        // Where the toolbar will rest once parked at the end of its travel.
+-        float parkShift =
+-                restTranslation() + Math.max(0, parkTravel()) - container.getTranslationY();
++        // Where the toolbar will rest once parked at the end of its travel, and then seated above
++        // the navigation bar the way apply() seats it.
++        float rest = restTranslation();
++        float parked = rest + Math.max(0, parkTravel());
++        float parkShift = parked - container.getTranslationY();
+         int[] toolbarAt = new int[2];
+         mToolbar.getLocationInWindow(toolbarAt);
++        float barTop = originCenterY() - mPillHeightPx / 2f;
++        View root = container.getRootView();
++        if (toolbarAt[1] > 0 && root.getHeight() > 0) {
++            float parkedBottom = toolbarAt[1] + parkShift + barTop + mPillHeightPx;
++            float limit = root.getHeight() - navigationInset(container);
++            parkShift += seatedTranslation(parked, parkedBottom, limit, rest) - parked;
++        }
+         int[] contentAt = new int[2];
+         View content = mToolbar.getRootView().findViewById(android.R.id.content);
+         if (content != null) content.getLocationInWindow(contentAt);
+         float finalLeft = toolbarAt[0] - contentAt[0] + targetLeft;
+-        float finalTop =
+-                toolbarAt[1] - contentAt[1] + parkShift + (originCenterY() - mPillHeightPx / 2f);
++        float finalTop = toolbarAt[1] - contentAt[1] + parkShift + barTop;
+         int barColor = Color.WHITE;
+         if (mToolbar instanceof ToolbarPhone phone) {
+             barColor = phone.getBackgroundDrawable().getColor();
+@@ -772,11 +780,25 @@ public class BareFloatingPillController implements BrowserControlsStateProvider.
+         if (toolbarAt[1] <= 0 || root.getHeight() <= 0) return;
+         float clipBottom = toolbarAt[1] + clipTop + clipHeight;
+         float limit = root.getHeight() - navigationInset(container);
++        container.setTranslationY(
++                seatedTranslation(
++                        container.getTranslationY(), clipBottom, limit, mRestTranslation));
++    }
++
++    /**
++     * The container translation that keeps the visible bar above the navigation bar.
++     *
++     * @param translation The container translation before seating.
++     * @param clipBottom Bottom of the visible bar in window coordinates at that translation.
++     * @param limit Top of the navigation bar in window coordinates.
++     * @param restTranslation The bar is never moved above this translation.
++     */
++    static float seatedTranslation(
++            float translation, float clipBottom, float limit, float restTranslation) {
+         float extra = limit - clipBottom;
+-        if (extra >= -1f) return;
+-        float next = container.getTranslationY() + extra;
+-        if (next < mRestTranslation) next = mRestTranslation;
+-        container.setTranslationY(next);
++        if (extra >= -1f) return translation;
++        float next = translation + extra;
++        return next < restTranslation ? restTranslation : next;
+     }
+ 
+     private int navigationInset(View view) {
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+index cec23b8..b814f95 100755
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/BareFloatingPillControllerTest.java
+@@ -339,6 +339,51 @@ public class BareFloatingPillControllerTest {
+         assertEquals(1f, holdTop(1f), EPS);
+     }
+ 
++    @Test
++    public void testSeatingMovesTheBarUpOnlyByTheOverflow() {
++        // Clear of the navigation bar, or within a pixel of it: unchanged.
++        assertEquals(300f, seat(300f, 2700f, 0f), EPS);
++        assertEquals(300f, seat(300f, 2736f, 0f), EPS);
++        // Over it: up by the overflow.
++        assertEquals(193f, seat(300f, 2842f, 0f), EPS);
++        // Never above the resting translation.
++        assertEquals(250f, seat(300f, 2842f, 250f), EPS);
++    }
++
++    @Test
++    public void testCollapsedBackdropLandsOnTheSeatedBar() {
++        // A 1280x2856 screen at density 3.3125: bottom controls 466 px, all scrolling off, touch
++        // strip 159 px, so the toolbar parks 307 px down. Its untranslated top is 2390 px, the
++        // collapsed bar is 106 px tall starting 39 px into it, and the navigation bar starts at
++        // 2735 px.
++        int span = 466;
++        float parked = 466 - 159;
++        float toolbarTop = 2390f;
++        float barTop = 39f;
++        float barHeight = 106f;
++        float limit = 2735f;
++
++        float parkedBottom = toolbarTop + parked + barTop + barHeight;
++        float seated =
++                BareFloatingPillController.seatedTranslation(parked, parkedBottom, limit, 0f);
++        float seatedTop = toolbarTop + seated + barTop;
++        assertEquals(2629f, seatedTop, EPS);
++
++        // Without seating, the rect is the one the phone logged and it lands under the bar, in the
++        // navigation bar strip, once the controls are scrolled off.
++        BareCollapsedBarBackdrop.State unseated =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        394f, toolbarTop + parked + barTop, 492f, barHeight, span, 3.3125f, 0);
++        assertEquals(2270f, unseated.top, EPS);
++        assertTrue(unseated.top + span >= limit);
++
++        // With seating, the compositor offset of a full scroll puts it exactly on the bar.
++        BareCollapsedBarBackdrop.State state =
++                BareCollapsedBarBackdrop.forCollapsedBar(
++                        394f, seatedTop, 492f, barHeight, span, 3.3125f, 0);
++        assertEquals(seatedTop, state.top + span, EPS);
++    }
++
+     private static float hold(
+             float offset, boolean atBottom, boolean release, int easeMs) {
+         return BareFloatingPillController.bottomHoldShape(
+@@ -351,6 +396,11 @@ public class BareFloatingPillControllerTest {
+                 offset, true, /* applyCollapse= */ false, true, false, 0);
+     }
+ 
++    private static float seat(float translation, float clipBottom, float restTranslation) {
++        return BareFloatingPillController.seatedTranslation(
++                translation, clipBottom, /* limit= */ 2735f, restTranslation);
++    }
++
+     private static void measure(FrameLayout parent, int width, int height) {
+         int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
+         int heightSpec = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY);
